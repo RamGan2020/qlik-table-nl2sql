@@ -259,6 +259,7 @@ try {
           rec.level_passed = cmp.ok ? 'L2' : 'L1';
           rec.why = cmp.why;
         } catch (e) {
+          rec.level_passed = rec.level_passed ?? 'L0';
           rec.error = e.message.slice(0, 300);
         }
       }

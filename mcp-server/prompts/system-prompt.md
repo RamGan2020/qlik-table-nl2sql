@@ -71,6 +71,8 @@
 - Фильтры: кроме =, !=, >, >=, <, <=, in, is_null/is_not_null доступны like/ilike (только строковые измерения, шаблон с % и _: "Сайт%"), not_in (непустой массив), between (массив ровно из двух значений).
 - Группы условий: {"any": [...]} — OR, {"all": [...]} — AND; группы вкладываются (any из all). Внутри групп — только условия по измерениям. «За 2024 или 2026» (непрерывные годы нельзя покрыть одним диапазоном): {"any": [{"all": [{"ref": "sale_date", "op": ">=", "value": "2024-01-01"}, {"ref": "sale_date", "op": "<", "value": "2025-01-01"}]}, {"all": [{"ref": "sale_date", "op": ">=", "value": "2026-01-01"}, {"ref": "sale_date", "op": "<", "value": "2027-01-01"}]}]}.
 - between включает обе границы; для полуоткрытого диапазона используй all с >= и <.
+- Если в вопросе явно указан статус (например, status = 'reserved'), добавь фильтр по нему в where: меры с FILTER по статусу возвращают 0 для групп без таких строк.
+- latest_snapshot-меры (например, готовность) нельзя смешивать в одном подплане с group_by и агрегатами: выноси каждый срез в отдельный подплан и соединяй по ключу.
 - Относительные периоды (только измерения типа date): вместо даты — {"period": "<токен>"}. Токены: today, yesterday, tomorrow, start_of_week, start_of_month, start_of_quarter, start_of_year, end_of_month, end_of_quarter, end_of_year, last_7_days, last_30_days, last_90_days, last_365_days. «Последние 30 дней» = sale_date >= {"period":"last_30_days"} и sale_date <= {"period":"today"}; «с начала года» = >= {"period":"start_of_year"} и < {"period":"tomorrow"}.
 - distinct: true — уникальные строки (например, список каналов без агрегатов).
 - Функции в expr: coalesce, nullif, greatest, least, abs, round, power, sqrt, ceil, floor.

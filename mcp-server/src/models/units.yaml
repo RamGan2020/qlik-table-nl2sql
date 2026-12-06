@@ -57,6 +57,7 @@ measures:
     type: simple
     sql: "COUNT(*) FILTER (WHERE units.status = 'reserved')"
     synonyms: ["забронировано", "брони"]
+    notes: "Считает 0 для объектов без брони. Если нужны только объекты, где бронь есть, добавь фильтр status = 'reserved'."
   - name: sold_units
     label: "Проданные квартиры"
     type: simple

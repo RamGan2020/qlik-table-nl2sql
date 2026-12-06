@@ -145,7 +145,7 @@ const unionSchema = z
 const planSchema = z
   .object({
     with: z.array(subplanSchema).min(1).max(5).optional(),
-    join: z.array(joinSchema).min(2).max(5).optional(),
+    join: z.array(joinSchema).min(1).max(5).optional(),
     union: unionSchema.optional(),
     from: z.string().min(1).optional(), // v1: модель-факт (взаимоисключает with/join)
     select: z.array(z.union([v1Item, v2Item])).min(1).max(20).optional(),
@@ -215,8 +215,10 @@ export function parsePlan(raw) {
     }
   } else {
     if (!plan.select) throw new Error('План некорректен: нужен select (или union)');
-    if (plan.with && !plan.join) {
-      throw new Error('План некорректен: подпланы (with) требуют соединения (join)');
+    if (plan.with && plan.with.length > 1 && (!plan.join || plan.join.length < 2)) {
+      throw new Error(
+        `План некорректен: для ${plan.with.length} подпланов нужен join из FROM и JOIN (минимум 2 элемента)`,
+      );
     }
     if (plan.with && plan.from) {
       throw new Error('План некорректен: from нельзя сочетать с with — либо одна модель, либо подпланы');

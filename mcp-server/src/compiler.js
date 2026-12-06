@@ -1049,9 +1049,6 @@ export function compilePlan(plan, semantic) {
   resetRoleAliases();
   if (plan.union) return compileUnionPlan(plan, semantic);
   if (plan.with?.length) return compileWithPlan(plan, semantic);
-  if (plan.having?.length) {
-    throw new Error('having поддержан только во внешнем запросе с подпланами (with); в v1 фильтр по мере задаётся в where');
-  }
   const model = findModel(semantic, plan.from);
 
   const orderExprs = (plan.order_by ?? []).map((o) => {
@@ -1059,9 +1056,13 @@ export function compilePlan(plan, semantic) {
     return `${o.alias} ${(o.dir ?? 'asc').toUpperCase()}${o.nulls ? ` NULLS ${o.nulls.toUpperCase()}` : ''}`;
   });
 
+  // в v1 having — это те же условия, что where: фильтры по мерам уходят в HAVING,
+  // по измерениям — в WHERE (см. assembleModelQuery)
+  const where = [...(plan.where ?? []), ...(plan.having ?? [])];
+
   const { text } = assembleModelQuery(
     {
-      model, selectItems: plan.select, where: plan.where, groupBy: plan.group_by,
+      model, selectItems: plan.select, where, groupBy: plan.group_by,
       orderExprs, limit: plan.limit, distinct: plan.distinct === true,
     },
     semantic,
@@ -1128,15 +1129,22 @@ function compileWithPlan(plan, semantic) {
     const { text, aliases } = assembleModelQuery(
       { model, selectItems: sp.select, where: sp.where, groupBy: sp.group_by },
       semantic,
-      { allowSnapshot: false, shadowed },
+      { allowSnapshot: true, shadowed },
     );
     cteCols.set(sp.name, aliases);
     inners.push(`${sp.name} AS (${text})`);
   }
 
-  // соединение
-  const join = plan.join ?? [];
-  if (join.length < 2) throw new Error('join: нужно минимум два подплана для соединения');
+  // соединение: один подплан можно использовать как FROM без join
+  const join = plan.join?.length
+    ? plan.join
+    : plan.with.length === 1
+      ? [{ cte: plan.with[0].name }]
+      : [];
+  if (!join.length) throw new Error('join: нужен хотя бы один подплан (FROM)');
+  if (plan.with.length > 1 && join.length < 2) {
+    throw new Error(`join: для ${plan.with.length} подпланов нужны FROM и JOIN`);
+  }
   if (!cteCols.has(join[0].cte)) throw new Error(`join: неизвестный подплан "${join[0].cte}"`);
   if (join[0].type || join[0].on) throw new Error('join: первая запись — это FROM, у неё не должно быть type/on');
   const introduced = new Set([join[0].cte]);
@@ -1268,6 +1276,12 @@ function compileWithPlan(plan, semantic) {
       .map(([alias]) => alias);
     if (hasAgg && nonAgg.length) {
       throw new Error(`group_by: при агрегатах во внешнем select укажите group_by по колонкам: ${nonAgg.join(', ')}`);
+    }
+    if (plan.having?.length && nonAgg.length) {
+      throw new Error(
+        `having без group_by: неагрегированные колонки ${nonAgg.join(', ')} — ` +
+        `добавьте group_by или уберите их из select`,
+      );
     }
   }
   const havings = (plan.having ?? []).map((f) => renderAliasFilter(f, selectMeta, cteCols));

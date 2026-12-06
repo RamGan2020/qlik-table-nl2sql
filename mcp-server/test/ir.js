@@ -95,6 +95,17 @@ rejects('limit = 0', { from: 'sales', select: [{ ref: 'deals', alias: 'deals' }]
 rejects('select не массив', { from: 'sales', select: 'deals' }, 'select');
 rejects('order_by без alias', { from: 'sales', select: [{ ref: 'deals', alias: 'deals' }], order_by: [{ dir: 'asc' }] }, 'alias');
 
+accepts('один подплан без join', {
+  with: [{ name: 'f', from: 'sales', select: [{ ref: 'deals', alias: 'deals' }] }],
+  select: [{ cte: 'f', col: 'deals', alias: 'deals' }],
+});
+rejects('два подплана без join', {
+  with: [
+    { name: 'a', from: 'sales', select: [{ ref: 'deals', alias: 'deals' }] },
+    { name: 'b', from: 'channels', select: [{ ref: 'name', alias: 'name' }] },
+  ],
+  select: [{ cte: 'a', col: 'deals', alias: 'deals' }],
+}, 'join');
 accepts('union-план', {
   union: {
     op: 'union_all',

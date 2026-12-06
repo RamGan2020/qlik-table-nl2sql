@@ -247,6 +247,16 @@ refused('like по числовому измерению', semantic, {
   where: [{ ref: 'sale_date', op: 'like', value: '2026%' }],
 }, 'строковых');
 
+refused('having без group_by', semantic, {
+  with: [
+    { name: 'a', from: 'sales', select: [{ ref: 'deals', alias: 'deals' }] },
+    { name: 'b', from: 'channels', select: [{ ref: 'name', alias: 'name' }] },
+  ],
+  join: [{ cte: 'a' }, { cte: 'b', type: 'cross' }],
+  select: [{ cte: 'a', col: 'deals', alias: 'deals' }],
+  having: [{ ref: 'deals', op: '>', value: 0 }],
+}, 'having без group_by');
+
 // ---------- синтетические схемы ----------
 
 const ordersModel = {
@@ -439,6 +449,55 @@ const customersModel = {
   };
   const sql = compiles('CTE с именем таблицы', semantic, plan, ['FROM public."channels"']);
   if (sql) await executes('CTE с именем таблицы', sql);
+}
+
+// ---------- v1 having ----------
+
+{
+  const sql = compiles('v1 having по мере', semantic, {
+    from: 'sales',
+    select: [{ ref: 'channel', alias: 'channel' }, { ref: 'revenue', alias: 'revenue' }],
+    having: [{ ref: 'revenue', op: '>', value: 0 }],
+  }, ['HAVING']);
+  if (sql) await executes('v1 having по мере', sql);
+}
+
+// ---------- один подплан без join ----------
+
+{
+  const plan = {
+    with: [{
+      name: 'f',
+      from: 'sales',
+      select: [{ ref: 'deals', alias: 'deals' }],
+      where: [{ ref: 'sale_date', op: '>=', value: '2026-01-01' }, { ref: 'sale_date', op: '<', value: '2027-01-01' }],
+    }],
+    select: [{ cte: 'f', col: 'deals', alias: 'deals' }],
+  };
+  const sql = compiles('один подплан без join', semantic, plan, ['WITH f AS']);
+  if (sql) await executes('один подплан без join', sql);
+}
+
+// ---------- latest_snapshot в подплане ----------
+
+{
+  const plan = {
+    with: [
+      { name: 'snap', from: 'construction_progress', select: [
+        { ref: 'building', alias: 'building' },
+        { ref: 'readiness_pct', alias: 'readiness' },
+      ] },
+      { name: 'bld', from: 'buildings', select: [{ ref: 'name', alias: 'building' }] },
+    ],
+    join: [{ cte: 'snap' }, { cte: 'bld', type: 'left', on: [['building', 'building']] }],
+    select: [
+      { cte: 'snap', col: 'building', alias: 'building' },
+      { cte: 'snap', col: 'readiness', alias: 'readiness' },
+    ],
+    order_by: [{ alias: 'building', dir: 'asc' }],
+  };
+  const sql = compiles('latest_snapshot в подплане', semantic, plan, ['DISTINCT ON (p.building_id)']);
+  if (sql) await executes('latest_snapshot в подплане', sql);
 }
 
 // ---------- арифметика периодов ----------
