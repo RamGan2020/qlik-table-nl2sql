@@ -225,6 +225,30 @@ async function executes(name, sql, minRows = 1) {
 
 // ---------- валидация ----------
 
+{
+  const sql = compiles('group_by по алиасу', semantic, {
+    from: 'construction_progress',
+    select: [
+      { ref: 'building_full', alias: 'building' },
+      { ref: 'construction_costs', alias: 'cost' },
+      { ref: 'planned_construction_costs', alias: 'plan_cost' },
+    ],
+    where: [{ ref: 'month', op: '>=', value: '2026-01-01' }, { ref: 'month', op: '<', value: '2027-01-01' }],
+    group_by: ['building'],
+  }, ['GROUP BY']);
+  if (sql) await executes('group_by по алиасу', sql);
+}
+
+refused('group_by по алиасу не покрывает все измерения', semantic, {
+  from: 'sales',
+  select: [
+    { ref: 'channel', alias: 'ch' },
+    { ref: 'month', alias: 'm' },
+    { ref: 'deals', alias: 'deals' },
+  ],
+  group_by: ['ch'],
+}, 'не перечислены');
+
 refused('group_by не покрывает измерения select', semantic, {
   from: 'sales',
   select: [

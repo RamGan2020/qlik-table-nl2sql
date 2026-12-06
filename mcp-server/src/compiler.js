@@ -890,8 +890,10 @@ function assembleModelQuery({ model, selectItems, where, groupBy, orderExprs = [
   let groupExprs = [];
   if (groupBy?.length) {
     groupExprs = groupBy.map((ref) => {
-      const item = items.find((i) => i.ref === ref);
-      if (!item) throw new Error(`group_by "${ref}": нет такого ref в select (группировать можно только по элементам select с ref)`);
+      // group_by принимает и ref, и алиас колонки select: модель часто пишет
+      // {"ref":"building_full","alias":"building"} + group_by ["building"]
+      const item = items.find((i) => i.ref === ref) ?? items.find((i) => i.alias === ref);
+      if (!item) throw new Error(`group_by "${ref}": нет такого ref или алиаса в select (группировать можно только по элементам select)`);
       if (item.entity.kind !== 'dimension') throw new Error(`group_by "${ref}": группировка только по измерениям`);
       return item.entity.expr;
     });
@@ -911,7 +913,9 @@ function assembleModelQuery({ model, selectItems, where, groupBy, orderExprs = [
   // Явный group_by обязан покрывать все измерения select, иначе SQL некорректен:
   // СУБД упадёт уже при выполнении, а не при компиляции.
   if (groupBy?.length) {
-    const missing = dimItems.filter((i) => !groupBy.includes(i.ref)).map((i) => i.ref);
+    const missing = dimItems
+      .filter((i) => !groupBy.includes(i.ref) && !groupBy.includes(i.alias))
+      .map((i) => i.ref ?? i.alias);
     if (missing.length) {
       throw new Error(
         `group_by: не перечислены измерения из select: ${missing.join(', ')} — ` +
