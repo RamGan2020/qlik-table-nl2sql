@@ -211,11 +211,17 @@ refused('scale на измерении', {
   from: 'sales',
   select: [{ ref: 'channel', alias: 'channel', scale: 100 }],
 }, 'scale/round');
-refused('latest_snapshot + group_by', {
-  from: 'construction_progress',
-  select: [{ ref: 'building', alias: 'building' }, { ref: 'readiness_pct', alias: 'r' }],
-  group_by: ['building'],
-}, 'latest_snapshot');
+{
+  const sql = compiles('latest_snapshot + избыточный group_by', {
+    from: 'construction_progress',
+    select: [{ ref: 'building', alias: 'building' }, { ref: 'readiness_pct', alias: 'r' }],
+    group_by: ['building'],
+  }, ['DISTINCT ON (p.building_id)']);
+  if (sql) {
+    check('latest_snapshot: group_by проигнорирован', !/GROUP BY/.test(sql), sql);
+    await executes('latest_snapshot + group_by', sql);
+  }
+}
 refused('дубль алиаса', {
   from: 'sales',
   select: [{ ref: 'deals', alias: 'x' }, { ref: 'revenue', alias: 'x' }],

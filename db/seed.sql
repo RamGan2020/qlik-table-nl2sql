@@ -345,6 +345,20 @@ END $$;
         END LOOP;
 END $$;
 
+-- ---------- Дата выхода квартиры в продажу ----------
+-- У проданных — за 30–329 дней до сделки, у остальных — 30–429 дней до текущей даты.
+-- Нужна для метрики «среднее время продажи» (sale_date - listed_at).
+
+UPDATE units u
+SET listed_at = COALESCE(
+    (SELECT s.sale_date - (30 + (u.unit_id * 17) % 300)
+     FROM sales s
+     WHERE s.unit_id = u.unit_id
+     ORDER BY s.sale_date
+     LIMIT 1),
+    CURRENT_DATE - (30 + (u.unit_id * 23) % 400)
+);
+
 -- ---------- Cash-flow (поступления / затраты, план/факт) ----------
 
 DO $$

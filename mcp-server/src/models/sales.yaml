@@ -74,6 +74,12 @@ dimensions:
     type: string
     synonyms: ["ДДУ", "уступка", "рассрочка"]
     domain: ["ДДУ", "Уступка права", "Рассрочка"]
+  - name: listed_at
+    label: "Дата выхода квартиры в продажу"
+    type: date
+    sql: "units.listed_at"
+    requires_join: ["units"]
+    synonyms: ["дата начала экспозиции", "когда выставили на продажу", "старт продаж квартиры"]
 measures:
   - name: revenue
     label: "Выручка от продаж"
@@ -122,6 +128,24 @@ measures:
     denominator_sql: "COUNT(*)"
     requires_join: ["units"]
     synonyms: ["средний метраж сделки", "средняя площадь продаж"]
+  - name: avg_days_to_sale
+    label: "Среднее время продажи квартиры, дней"
+    type: simple
+    sql: "AVG(sales.sale_date - units.listed_at)"
+    requires_join: ["units"]
+    synonyms:
+      - "среднее время продажи"
+      - "средний срок экспозиции"
+      - "за сколько дней продается квартира"
+      - "сколько дней продается квартира"
+      - "время до продажи"
+    notes: "Разница sale_date - units.listed_at в днях, только по проданным квартирам. Не путать со сроком брони (reserved_at -> expires_at)."
+  - name: median_days_to_sale
+    label: "Медианное время продажи квартиры, дней"
+    type: simple
+    sql: "(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY sales.sale_date - units.listed_at))::numeric"
+    requires_join: ["units"]
+    synonyms: ["медианное время продажи", "медианный срок экспозиции"]
   - name: deals_share_pct
     label: "Доля в числе сделок, %"
     type: simple

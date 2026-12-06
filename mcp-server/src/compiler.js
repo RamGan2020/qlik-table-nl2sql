@@ -860,15 +860,26 @@ function assembleModelQuery({ model, selectItems, where, groupBy, orderExprs = [
   if (snapshotItems.length && !allowSnapshot) {
     throw new Error('latest_snapshot-меры в подпланах не поддержаны — вынеси их в основной запрос');
   }
+  let effectiveGroupBy = groupBy;
   if (snapshotItems.length) {
     if (snapshotItems.length !== measureItems.length) {
       throw new Error('latest_snapshot-меры нельзя смешивать с агрегирующими мерами в одном запросе');
     }
-    if (groupBy?.length || havings.length) {
-      throw new Error('latest_snapshot-меры не работают с group_by и фильтрами по мерам');
+    if (havings.length) {
+      throw new Error('latest_snapshot-меры не работают с фильтрами по агрегирующим мерам');
     }
     if (distinct) {
       throw new Error('distinct не сочетается с latest_snapshot: срез уже уникален по ключу');
+    }
+    // Срез уже даёт одну строку на ключ: group_by по измерениям избыточен.
+    // Модель часто добавляет его автоматически — не роняем план, а игнорируем.
+    if (groupBy?.length) {
+      for (const ref of groupBy) {
+        const item = items.find((i) => i.ref === ref) ?? items.find((i) => i.alias === ref);
+        if (!item) throw new Error(`group_by "${ref}": нет такого ref или алиаса в select`);
+        if (item.entity.kind !== 'dimension') throw new Error(`group_by "${ref}": группировка только по измерениям`);
+      }
+      effectiveGroupBy = [];
     }
     const keys = new Set(snapshotItems.map((i) => String(i.entity.snapshotKey)));
     if (keys.size > 1) {
@@ -888,8 +899,8 @@ function assembleModelQuery({ model, selectItems, where, groupBy, orderExprs = [
   });
 
   let groupExprs = [];
-  if (groupBy?.length) {
-    groupExprs = groupBy.map((ref) => {
+  if (effectiveGroupBy?.length) {
+    groupExprs = effectiveGroupBy.map((ref) => {
       // group_by принимает и ref, и алиас колонки select: модель часто пишет
       // {"ref":"building_full","alias":"building"} + group_by ["building"]
       const item = items.find((i) => i.ref === ref) ?? items.find((i) => i.alias === ref);
@@ -912,9 +923,9 @@ function assembleModelQuery({ model, selectItems, where, groupBy, orderExprs = [
 
   // Явный group_by обязан покрывать все измерения select, иначе SQL некорректен:
   // СУБД упадёт уже при выполнении, а не при компиляции.
-  if (groupBy?.length) {
+  if (effectiveGroupBy?.length) {
     const missing = dimItems
-      .filter((i) => !groupBy.includes(i.ref) && !groupBy.includes(i.alias))
+      .filter((i) => !effectiveGroupBy.includes(i.ref) && !effectiveGroupBy.includes(i.alias))
       .map((i) => i.ref ?? i.alias);
     if (missing.length) {
       throw new Error(

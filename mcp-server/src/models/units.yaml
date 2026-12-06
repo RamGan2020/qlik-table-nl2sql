@@ -45,6 +45,10 @@ dimensions:
     type: string
     synonyms: ["available/sold/reserved", "свободна/продана/бронь"]
     domain: ["available", "sold", "reserved"]
+  - name: listed_at
+    label: "Дата выхода в продажу"
+    type: date
+    synonyms: ["дата начала экспозиции", "когда выставили на продажу", "старт продаж квартиры"]
 measures:
   - name: available_units
     label: "Остаток квартир (свободные)"

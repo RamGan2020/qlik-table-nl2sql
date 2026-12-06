@@ -5,7 +5,7 @@
 export const FALLBACK_SCHEMA = `TABLE objects (object_id integer PK, name text, city text, address text, status text, start_date date, end_date date);
 TABLE buildings (building_id integer PK, object_id integer FK->objects, name text, floors integer, sections integer, plan_finish date);
 TABLE channels (channel_id integer PK, name text);
-TABLE units (unit_id integer PK, building_id integer FK->buildings, unit_number text, rooms integer, area numeric, floor integer, base_price numeric, status text);
+TABLE units (unit_id integer PK, building_id integer FK->buildings, unit_number text, rooms integer, area numeric, floor integer, base_price numeric, status text, listed_at date);
 TABLE dim_date (date_id date PK, year integer, month integer, month_name text, quarter integer);
 TABLE construction_progress (progress_id integer PK, building_id integer FK->buildings, month date, stage text, plan_pct numeric, fact_pct numeric, plan_cost numeric, fact_cost numeric);
 TABLE sales (sale_id integer PK, unit_id integer FK->units, sale_date date, channel_id integer FK->channels, price numeric, price_per_m2 numeric, discount_pct numeric, mortgage boolean, contract text);

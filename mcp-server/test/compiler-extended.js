@@ -524,6 +524,24 @@ const customersModel = {
   if (sql) await executes('latest_snapshot в подплане', sql);
 }
 
+// ---------- время продажи (listed_at) ----------
+
+{
+  const sql = compiles('среднее время продажи по объектам', semantic, {
+    from: 'sales',
+    select: [
+      { ref: 'object', alias: 'object' },
+      { ref: 'avg_days_to_sale', alias: 'avg_days' },
+    ],
+    where: [
+      { ref: 'sale_date', op: '>=', value: '2026-01-01' },
+      { ref: 'sale_date', op: '<', value: '2027-01-01' },
+    ],
+    order_by: [{ alias: 'object', dir: 'asc' }],
+  }, ['AVG(s.sale_date - u.listed_at)']);
+  if (sql) await executes('среднее время продажи по объектам', sql);
+}
+
 // ---------- арифметика периодов ----------
 
 {

@@ -50,7 +50,8 @@ CREATE TABLE units (
     area        NUMERIC(6,2) NOT NULL,      -- площадь, м²
     floor       INT NOT NULL,
     base_price  NUMERIC(12,2) NOT NULL,     -- стартовая цена за м²
-    status      TEXT NOT NULL DEFAULT 'available'   -- available / sold / reserved
+    status      TEXT NOT NULL DEFAULT 'available',   -- available / sold / reserved
+    listed_at   DATE NOT NULL DEFAULT CURRENT_DATE   -- дата выхода квартиры в продажу
 );
 
 CREATE TABLE dim_date (

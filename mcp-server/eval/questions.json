@@ -256,5 +256,11 @@
     "level": 3,
     "question": "Доля сгоревших броней по каналам за 2026 год в процентах с одним знаком",
     "reference_sql": "SELECT c.name AS channel, round(100.0 * count(r.reservation_id) FILTER (WHERE r.status = 'expired') / nullif(count(r.reservation_id), 0), 1) AS expired_pct FROM channels c LEFT JOIN reservations r ON r.channel_id = c.channel_id AND r.reserved_at >= DATE '2026-01-01' AND r.reserved_at < DATE '2027-01-01' GROUP BY c.name ORDER BY expired_pct DESC"
+  },
+  {
+    "id": "avg-time-to-sale-2026",
+    "level": 2,
+    "question": "За какое среднее время продаются квартиры в 2026 году? Результат по проектам, дни с одним знаком после запятой",
+    "reference_sql": "SELECT o.name AS object, round(avg(s.sale_date - u.listed_at), 1) AS avg_days_to_sale FROM sales s JOIN units u ON u.unit_id = s.unit_id JOIN buildings b ON b.building_id = u.building_id JOIN objects o ON o.object_id = b.object_id WHERE s.sale_date >= DATE '2026-01-01' AND s.sale_date < DATE '2027-01-01' GROUP BY o.name ORDER BY object"
   }
 ]
