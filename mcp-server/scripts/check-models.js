@@ -64,20 +64,80 @@ try {
 
 const modelTables = new Set(models.map((m) => m.physical?.table).filter(Boolean));
 const relatedTables = new Set();
+const relIds = new Set();
+const relById = new Map(); // id -> Set<таблицы связи>
 for (const [i, r] of relationships.entries()) {
-  const where = `relationships.yaml · связь #${i + 1} (${r.from} -> ${r.to})`;
-  for (const side of [r.from, r.to]) {
-    const s = String(side ?? '');
-    if (!/^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
-      err(where, `сторона "${s}" должна быть в формате "таблица.колонка"`);
-      continue;
-    }
-    const t = s.split('.')[0];
-    relatedTables.add(t);
-    if (!modelTables.has(t)) err(where, `таблица "${t}" не совпадает ни с одной моделью (physical.table)`);
+  const where = `relationships.yaml · связь #${i + 1}${r.label ? ` ("${r.label}")` : ''}`;
+  if (r.id !== undefined) {
+    if (!/^[a-z][a-z0-9_]*$/.test(String(r.id))) err(where, `id "${r.id}": только латиница/цифры/подчёркивание`);
+    if (relIds.has(r.id)) err(where, `id "${r.id}" уже занят`);
+    relIds.add(r.id);
   }
+
+  let pairs;
+  if (Array.isArray(r.on) && r.on.length) {
+    pairs = [];
+    for (const p of r.on) {
+      if (!Array.isArray(p) || p.length !== 2) {
+        err(where, `on-пара должна быть [колонка, колонка], получено ${JSON.stringify(p)}`);
+        continue;
+      }
+      pairs.push([String(p[0]), String(p[1])]);
+    }
+    if (!pairs.length) continue;
+    const leftTable = pairs[0][0].split('.')[0];
+    const rightTable = pairs[0][1].split('.')[0];
+    for (const [a, b] of pairs) {
+      if (a.split('.')[0] !== leftTable || b.split('.')[0] !== rightTable) {
+        err(where, `on смешивает таблицы: ожидалось ${leftTable} -> ${rightTable}, получено ${a} -> ${b}`);
+      }
+    }
+  } else {
+    pairs = [[String(r.from ?? ''), String(r.to ?? '')]];
+  }
+
+  for (const [a, b] of pairs) {
+    for (const s of [a, b]) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
+        err(where, `сторона "${s}" должна быть в формате "таблица.колонка"`);
+        continue;
+      }
+      const t = s.split('.')[0];
+      relatedTables.add(t);
+      if (!modelTables.has(t)) err(where, `таблица "${t}" не совпадает ни с одной моделью (physical.table)`);
+    }
+  }
+  if (r.id !== undefined) {
+    relById.set(String(r.id), new Set(pairs.flatMap(([a, b]) => [a.split('.')[0], b.split('.')[0]])));
+  }
+
   if (r.role !== 'calendar' && r.type !== 'many_to_one' && r.type !== 'one_to_many') {
     err(where, 'type обязателен: many_to_one или one_to_many (без него компилятор не защитит запрос от fanout)');
+  }
+  if (r.join !== undefined && r.join !== 'left' && r.join !== 'inner') {
+    err(where, 'join: допустимо "left" или "inner"');
+  }
+}
+
+// requires_join: "таблица" или "таблица@id" (конкретная роль связи).
+function checkRequiresJoin(where, list) {
+  for (const entry of list ?? []) {
+    const s = String(entry);
+    const at = s.indexOf('@');
+    const table = at === -1 ? s : s.slice(0, at);
+    const role = at === -1 ? null : s.slice(at + 1);
+    if (!table || (at !== -1 && !role)) {
+      err(where, `requires_join "${s}": ожидается "таблица" или "таблица@id"`);
+      continue;
+    }
+    if (!relatedTables.has(table)) {
+      err(where, `requires_join: таблица "${table}" не фигурирует в relationships.yaml`);
+    }
+    if (role) {
+      const tables = relById.get(role);
+      if (!tables) err(where, `requires_join "${s}": нет связи с id "${role}"`);
+      else if (!tables.has(table)) err(where, `requires_join "${s}": связь "${role}" не относится к таблице "${table}"`);
+    }
   }
 }
 
@@ -142,9 +202,7 @@ for (const m of models) {
     if (names.has(d.name)) err(w, `имя "${d.name}" уже занято (${names.get(d.name)})`);
     names.set(d.name, reg('измерение', d.name));
     if (d.sql) checkSqlRefs(w, d.sql);
-    for (const t of d.requires_join ?? []) {
-      if (!relatedTables.has(t)) err(w, `requires_join: таблица "${t}" не фигурирует в relationships.yaml`);
-    }
+    checkRequiresJoin(w, d.requires_join);
     for (const s of d.synonyms ?? []) {
       const key = s.trim().toLowerCase();
       if (syns.has(key)) err(w, `синоним "${s}" уже занят (${syns.get(key)})`);
@@ -172,13 +230,37 @@ for (const m of models) {
       if (me.snapshot_key) checkRefsOnly(w, me.snapshot_key);
       if (me.order_by) checkRefsOnly(w, me.order_by);
     }
-    for (const t of me.requires_join ?? []) {
-      if (!relatedTables.has(t)) err(w, `requires_join: таблица "${t}" не фигурирует в relationships.yaml`);
+    if (me.partition_by !== undefined) {
+      if (me.type !== 'latest_snapshot') {
+        err(w, 'partition_by допустим только для latest_snapshot');
+      } else if (!Array.isArray(me.partition_by) || !me.partition_by.length) {
+        err(w, 'partition_by должен быть непустым массивом имён измерений');
+      } else {
+        const dims = new Set((m.dimensions ?? []).map((d) => d.name));
+        for (const ref of me.partition_by) {
+          if (!dims.has(ref)) err(w, `partition_by: нет измерения "${ref}"`);
+        }
+      }
     }
+    checkRequiresJoin(w, me.requires_join);
     for (const s of me.synonyms ?? []) {
       const key = s.trim().toLowerCase();
       if (syns.has(key)) err(w, `синоним "${s}" уже занят (${syns.get(key)})`);
       syns.set(key, reg('мера', me.name));
+    }
+  }
+
+  // несколько срезов в одной модели должны иметь общий ключ и разрез:
+  // иначе компилятор не сможет построить один DISTINCT ON
+  const snapshotMeasures = (m.measures ?? []).filter((x) => x.type === 'latest_snapshot');
+  if (snapshotMeasures.length > 1) {
+    const key = JSON.stringify(snapshotMeasures[0].snapshot_key);
+    if (snapshotMeasures.some((x) => JSON.stringify(x.snapshot_key) !== key)) {
+      err(where, 'latest_snapshot-меры должны иметь одинаковый snapshot_key');
+    }
+    const part = JSON.stringify(snapshotMeasures[0].partition_by ?? []);
+    if (snapshotMeasures.some((x) => JSON.stringify(x.partition_by ?? []) !== part)) {
+      err(where, 'latest_snapshot-меры должны иметь одинаковый partition_by');
     }
   }
 }

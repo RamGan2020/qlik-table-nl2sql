@@ -13,9 +13,9 @@ import { z } from 'zod';
 import { normalizeReadOnly } from './guard.js';
 import { loadSchemaColumns, loadSchemaText } from './schema.js';
 import { createSemanticLoader, renderSemanticBlock } from './semantic.js';
-import { callNlToSql } from './llm.js';
+import { callNlToSql, getSystemPromptTemplate } from './llm.js';
 import { parsePlan } from './ir.js';
-import { compilePlan } from './compiler.js';
+import { compilePlan, COMPILER_VERSION } from './compiler.js';
 import { createCache } from './cache.js';
 import { initTrace, traceStep } from './trace.js';
 import { createExamplesLoader, renderExamplesBlock } from './examples.js';
@@ -115,7 +115,11 @@ server.registerTool(
       traceStep('СЕМАНТИЧЕСКИЙ БЛОК (подмешивается в системный промпт)', semanticBlock);
       const examplesBlock = process.env.NL2SQL_EXAMPLES === '0' ? '' : renderExamplesBlock(getExamples());
       traceStep('ПРИМЕРЫ few-shot (eval/questions.json)', examplesBlock || '(выключены: NL2SQL_EXAMPLES=0)');
-      const cacheKey = cache.key([question, schemaText, semanticBlock, examplesBlock, config.model, config.baseUrl]);
+      // промпт входит в ключ: правка правил инвалидирует кэш, как и правка моделей
+      const cacheKey = cache.key([
+        question, schemaText, semanticBlock, examplesBlock,
+        getSystemPromptTemplate(), config.model, config.baseUrl, COMPILER_VERSION,
+      ]);
 
       let fromCache = false;
       let result = cache.get(cacheKey);

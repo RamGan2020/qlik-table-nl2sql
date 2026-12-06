@@ -27,7 +27,10 @@ export function normalizeReadOnly(sql) {
     .replace(/;+\s*$/, '')
     .trim();
 
-  if (!ALLOWED_FIRST.test(cleaned)) {
+  // UNION/INTERSECT/EXCEPT компилируются как "(SELECT ...) UNION (SELECT ...)",
+  // поэтому ведущие скобки допустимы, если внутри всё равно SELECT-подобный запрос.
+  const first = cleaned.replace(/^\(+\s*/, '');
+  if (!ALLOWED_FIRST.test(first)) {
     throw new Error('Разрешены только SELECT/WITH/EXPLAIN/VALUES/TABLE-запросы (read-only).');
   }
   if (FORBIDDEN.test(cleaned)) {

@@ -63,6 +63,7 @@ function renderMeasure(me) {
   if (me.requires_join?.length) parts.push(`Требует JOIN: ${me.requires_join.join(', ')}.`);
   if (me.type === 'latest_snapshot') {
     parts.push(`Тип "последний срез": актуальное значение "${me.sql}" внутри каждого "${me.snapshot_key}" (по ${me.order_by}). Выбирай эту меру для вопросов про текущее состояние; по месяцам её не суммировать и не усреднять.`);
+    if (me.partition_by?.length) parts.push(`Срез строится в разрезе: ${me.partition_by.join(', ')}.`);
   }
   if (me.notes) parts.push(`Важно: ${me.notes}`);
   return '- ' + parts.join(' ');
@@ -95,8 +96,19 @@ export function renderSemanticBlock(semantic) {
     for (const r of semantic.relationships) {
       const role = r.role === 'calendar' ? ' [календарная связь: джойнить по дате/месяцу]' : '';
       const label = r.label ? ` — ${r.label}` : '';
-      L.push(`- ${r.from} -> ${r.to} (${r.type})${label}${role}`);
+      const jt = r.join === 'left' ? ' [left join: строки без совпадения сохраняются]' : '';
+      const rid = r.id ? ` [id: ${r.id}]` : '';
+      let sides;
+      if (Array.isArray(r.on) && r.on.length) {
+        const leftTable = String(r.on[0][0]).split('.')[0];
+        const rightTable = String(r.on[0][1]).split('.')[0];
+        sides = `${leftTable} -> ${rightTable} по (${r.on.map(([a, b]) => `${a} = ${b}`).join(' AND ')})`;
+      } else {
+        sides = `${r.from} -> ${r.to}`;
+      }
+      L.push(`- ${sides} (${r.type})${rid}${jt}${label}${role}`);
     }
+    L.push('- В моделях requires_join вида "таблица@id" выбирает конкретную связь с этим id (роль), а не любую связь с таблицей.');
   }
   return L.join('\n');
 }

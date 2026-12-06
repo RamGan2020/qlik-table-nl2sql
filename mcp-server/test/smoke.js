@@ -81,6 +81,13 @@ try {
   check('execute_sql SELECT', sel.result?.structuredContent?.rows?.[0]?.n === 3,
     JSON.stringify(sel.result).slice(0, 200));
 
+  const un = await send('tools/call', {
+    name: 'execute_sql',
+    arguments: { sql: '(SELECT 1 AS x) UNION (SELECT 2 AS x)' },
+  });
+  check('execute_sql UNION в скобках', un.result?.structuredContent?.rowCount === 2,
+    JSON.stringify(un.result).slice(0, 200));
+
   const del = await send('tools/call', {
     name: 'execute_sql',
     arguments: { sql: 'DELETE FROM objects' },

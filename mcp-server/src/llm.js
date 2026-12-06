@@ -27,6 +27,13 @@ function loadPromptTemplate() {
   return text;
 }
 
+// Текст шаблона без подстановок — для ключа кэша: правка промпта должна
+// инвалидировать закэшированные ответы, иначе изменение правил не применится
+// к уже заданным вопросам.
+export function getSystemPromptTemplate() {
+  return loadPromptTemplate();
+}
+
 export function buildSystemPrompt(schemaText, semanticBlock = '', examplesBlock = '') {
   const semanticSection = semanticBlock ? `\n${semanticBlock}\n` : '';
   const examplesSection = examplesBlock ? `\n${examplesBlock}\n` : '';

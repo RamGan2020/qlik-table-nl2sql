@@ -224,7 +224,7 @@ refused('v2: cross с on', W({ join: [{ cte: 'a' }, { cte: 'b', type: 'cross', o
 refused('v2: нет on у inner', W({ join: [{ cte: 'a' }, { cte: 'b', type: 'inner' }] }), 'нужен on');
 refused('v2: select нет колонки', W({ select: [{ cte: 'a', col: 'nosuch', alias: 'x' }] }), 'нет колонки "nosuch"');
 refused('v2: where без подплана.колонки', W({ where: [{ ref: 'deals', op: '>', value: 1 }] }), '"подплан.колонка"');
-refused('v2: group_by во внешнем', W({ group_by: ['deals'] }), 'group_by во внешнем запросе');
+refused('v2: group_by по чужому алиасу', W({ group_by: ['nosuch'] }), 'group_by "nosuch"');
 refused('v2: expr с чужим cte', W({ select: [{ expr: { cte: 'nosuch', col: 'x' }, alias: 'y' }] }), 'неизвестный подплан "nosuch"');
 refused('v1: cte+col в одиночной модели', { from: 'sales', select: [{ cte: 'x', col: 'y', alias: 'z' }] }, 'cte+col допустимы только во внешнем запросе');
 refused('v1: ref в value несуществующий', {
