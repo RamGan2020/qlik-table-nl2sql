@@ -49,6 +49,7 @@ const config = {
   temperature: envNum(process.env.MOONSHOT_TEMPERATURE, 0),
   seed: envNum(process.env.MOONSHOT_SEED, 42),
   maxRows: envNum(process.env.MAX_ROWS, 1000),
+  examplesTopK: envNum(process.env.NL2SQL_EXAMPLES_TOP_K, 8),
 };
 
 const pool = new pg.Pool({
@@ -73,9 +74,10 @@ const getSemantic = createSemanticLoader(
   join(dirname(fileURLToPath(import.meta.url)), 'relationships.yaml'),
 );
 
-// few-shot примеры для промпта: вопросы и эталонные SQL из eval/questions.json
+// few-shot примеры для промпта: отдельный набор prompts/few-shot.json.
+// eval/questions.json — holdout-набор и в промпт не подмешивается.
 const getExamples = createExamplesLoader(
-  join(dirname(fileURLToPath(import.meta.url)), '../eval/questions.json'),
+  join(dirname(fileURLToPath(import.meta.url)), '../prompts/few-shot.json'),
 );
 
 const server = new McpServer({ name: 'qlik-table-nl2sql', version: '1.0.0' });
@@ -113,8 +115,10 @@ server.registerTool(
       const semantic = getSemantic();
       const semanticBlock = renderSemanticBlock(semantic);
       traceStep('СЕМАНТИЧЕСКИЙ БЛОК (подмешивается в системный промпт)', semanticBlock);
-      const examplesBlock = process.env.NL2SQL_EXAMPLES === '0' ? '' : renderExamplesBlock(getExamples());
-      traceStep('ПРИМЕРЫ few-shot (eval/questions.json)', examplesBlock || '(выключены: NL2SQL_EXAMPLES=0)');
+      const examplesBlock = process.env.NL2SQL_EXAMPLES === '0'
+        ? ''
+        : renderExamplesBlock(getExamples(), question, config.examplesTopK);
+      traceStep('ПРИМЕРЫ few-shot (prompts/few-shot.json, top-k)', examplesBlock || '(выключены: NL2SQL_EXAMPLES=0)');
       // промпт входит в ключ: правка правил инвалидирует кэш, как и правка моделей
       const cacheKey = cache.key([
         question, schemaText, semanticBlock, examplesBlock,

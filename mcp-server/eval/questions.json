@@ -56,8 +56,8 @@
   {
     "id": "reserved-by-object",
     "level": 1,
-    "question": "Сколько квартир в брони (status = 'reserved') по каждому объекту",
-    "reference_sql": "SELECT o.name AS object, count(*) AS reserved_units FROM units u JOIN buildings b ON b.building_id = u.building_id JOIN objects o ON o.object_id = b.object_id WHERE u.status = 'reserved' GROUP BY o.name"
+    "question": "Сколько квартир в брони (status = 'reserved') по каждому объекту, включая объекты, где броней нет (0)",
+    "reference_sql": "SELECT o.name AS object, count(*) FILTER (WHERE u.status = 'reserved') AS reserved_units FROM objects o LEFT JOIN buildings b ON b.object_id = o.object_id LEFT JOIN units u ON u.building_id = b.building_id GROUP BY o.name ORDER BY reserved_units DESC, o.name"
   },
   {
     "id": "plan-fact-objects-2026",

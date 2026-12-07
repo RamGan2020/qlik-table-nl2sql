@@ -1,16 +1,17 @@
-// Юнит-тест few-shot загрузчика (src/examples.js): реальный eval/questions.json +
-// поведение на временном файле (перечитывание по mtime, битый JSON, отсутствие файла).
+// Юнит-тест few-shot загрузчика и top-k отбора (src/examples.js):
+// отдельный prompts/few-shot.json + поведение на временном файле
+// (перечитывание по mtime, битый JSON, отсутствие файла).
 // Без БД и LLM. Запуск: node test/examples.js
 
-import { writeFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-import { createExamplesLoader, renderExamplesBlock } from '../src/examples.js';
+import { createExamplesLoader, renderExamplesBlock, selectExamples } from '../src/examples.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const realFile = join(root, 'eval', 'questions.json');
+const realFile = join(root, 'prompts', 'few-shot.json');
 
 let passed = 0;
 const failures = [];
@@ -24,17 +25,27 @@ function expect(cond, name, detail = '') {
   }
 }
 
-// --- реальный eval/questions.json ---
+const countQuestions = (block) => block.split('\n').filter((l) => l.startsWith('Вопрос:')).length;
+
+// --- реальный prompts/few-shot.json ---
 {
   const get = createExamplesLoader(realFile);
   const loaded = get();
-  expect(loaded.list.length >= 40, 'реальный questions.json: не меньше 40 примеров', `получено ${loaded.list.length}`);
-  const block = renderExamplesBlock(loaded);
+  expect(loaded.list.length >= 10, 'few-shot: не меньше 10 примеров', `получено ${loaded.list.length}`);
+
+  const block = renderExamplesBlock(loaded, 'Выручка по каналам продаж за 2025 год', 8);
   expect(block.includes('ПРИМЕРЫ ВОПРОСОВ'), 'блок начинается с заголовка');
-  expect(block.includes('Число сделок по каналам продаж за 2026 год'), 'блок содержит вопрос первого кейса');
-  expect(block.includes("FROM sales s JOIN channels c ON c.channel_id = s.channel_id"), 'блок содержит эталонный SQL');
-  const firstLevelIdx = block.indexOf('Вопрос:');
-  expect(block.slice(firstLevelIdx).includes('Сколько всего квартир продано за весь период'), 'сортировка от простых: ранний уровень-1 кейс в начале');
+  expect(block.includes('Выручка по каналам продаж за 2025 год'), 'top-k выбирает релевантный пример');
+  expect(block.includes('FROM sales s JOIN channels c ON c.channel_id = s.channel_id'), 'блок содержит эталонный SQL');
+  expect(countQuestions(block) <= 8, 'top-k: не больше 8 примеров', `получено ${countQuestions(block)}`);
+
+  const selected = selectExamples(loaded.list, 'медианный срок продажи по каналам', 3);
+  expect(selected.length === 3, 'selectExamples: ровно k примеров', `получено ${selected.length}`);
+  expect(selected.some((c) => c.question.includes('Медианный срок продажи')),
+    'selectExamples: релевантный пример попал в top-k', JSON.stringify(selected.map((c) => c.question)));
+
+  const firstFive = renderExamplesBlock(loaded, '', 5);
+  expect(countQuestions(firstFive) === 5, 'пустой вопрос: первые k по уровню', `получено ${countQuestions(firstFive)}`);
   expect(renderExamplesBlock({ list: [], raw: '[]' }) === '', 'пустой список -> пустой блок');
 }
 

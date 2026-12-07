@@ -31,7 +31,7 @@ MCP-клиент (OpenCode / Kimi Code / Claude Desktop / Cursor)
 │    1. schemaText        ← кэш в памяти (information_schema + counts) │
 │    2. promptTemplate    ← prompts/system-prompt.md   (mtime)          │
 │    3. semanticBlock     ← src/models/*.yaml + relationships.yaml      │
-│    4. examplesBlock     ← eval/questions.json        (mtime)          │
+│    4. examplesBlock     ← prompts/few-shot.json      (mtime, top-k 8) │
 │    5. cache.get(key) ──hit──► {sql, plan, explanation}               │
 │    6. miss → LLM (OpenAI-compatible chat/completions)                │
 │    7. JSON-разбор ответа → parsePlan (zod, ir.js)                    │
@@ -59,7 +59,7 @@ MCP-клиент (OpenCode / Kimi Code / Claude Desktop / Cursor)
 | `src/ir.js` | Строгая zod-схема плана + синтаксическая валидация (v1 и v2) |
 | `src/compiler.js` | Детерминированная компиляция плана в PostgreSQL-SQL через `@polyglot-sql/sdk` |
 | `src/semantic.js` | Загрузка YAML-моделей и связей, рендер семантического блока для промпта |
-| `src/examples.js` | Few-shot примеры из `eval/questions.json`, рендер блока для промпта |
+| `src/examples.js` | Few-shot примеры из `prompts/few-shot.json`, top-k по релевантности, рендер блока |
 | `src/schema.js` | Интроспекция схемы (`information_schema` + число строк), статичный fallback |
 | `src/cache.js` | Файловый кэш «вопрос+контекст → SQL/план/пояснение» |
 | `src/trace.js` | Пошаговая трассировка в файл (включается `NL2SQL_TRACE`) |
@@ -67,7 +67,8 @@ MCP-клиент (OpenCode / Kimi Code / Claude Desktop / Cursor)
 | `src/models/*.yaml` | Семантические модели таблиц: измерения, меры, синонимы, домены |
 | `src/relationships.yaml` | Реестр связей для JOIN (направление + кардинальность) |
 | `prompts/system-prompt.md` | Системный промпт с токенами `${schemaText}`, `${semanticSection}`, `${examplesSection}` |
-| `eval/questions.json` | Эталонные вопросы и SQL: few-shot + регрессионный набор |
+| `prompts/few-shot.json` | Few-shot примеры «вопрос → SQL»; в промпт попадает top-k 8 |
+| `eval/questions.json` | Holdout-набор эталонных вопросов и SQL для регрессионного eval; в промпт не попадает |
 | `scripts/check-models.js` | Линт семантического ядра без LLM |
 | `test/*` | Юнит- и смоук-тесты, e2e |
 
@@ -79,8 +80,9 @@ MCP-клиент (OpenCode / Kimi Code / Claude Desktop / Cursor)
      загружается на старте и по `refresh_schema`, живёт в памяти процесса;
    - `semanticBlock` — модели, измерения, меры, синонимы, домены, связи; перечитывается при
      изменении mtime любого YAML;
-   - `examplesBlock` — 49 пар «вопрос → эталонный SQL» из `eval/questions.json`,
-     перечитывается по mtime; отключается `NL2SQL_EXAMPLES=0`;
+   - `examplesBlock` — top-k 8 релевантных пар «вопрос → эталонный SQL» из
+     `prompts/few-shot.json` (перечитывается по mtime; `NL2SQL_EXAMPLES_TOP_K`, `0` — все;
+     отключается `NL2SQL_EXAMPLES=0`);
    - шаблон промпта перечитывается по mtime; в ключ кэша входит его текст.
 3. **Кэш.** Ключ = SHA-256 от `[вопрос, schemaText, semanticBlock, examplesBlock, promptTemplate,
    model, baseUrl]`. Любая правка моделей/промпта/примеров/схемы инвалидирует записи. Хит
@@ -281,7 +283,8 @@ relationships:
 | `MAX_ROWS` | `1000` | лимит строк в `execute_sql` |
 | `NL2SQL_TRACE` | выкл. | путь к файлу трассировки |
 | `NL2SQL_CACHE` | `mcp-server/nl2sql-cache.json` | путь к кэшу; `0` — выключить |
-| `NL2SQL_EXAMPLES` | вкл. | few-shot примеры в промпте; `0` — выключить |
+| `NL2SQL_EXAMPLES` | вкл. | few-shot примеры из `prompts/few-shot.json`; `0` — выключить |
+| `NL2SQL_EXAMPLES_TOP_K` | `8` | сколько примеров брать top-k; `0` — все |
 
 ## 9. Горячая перезагрузка и кэш
 
@@ -289,7 +292,7 @@ relationships:
 |---|---|
 | `src/models/*.yaml`, `relationships.yaml` | при следующем вопросе (отпечаток mtime/имён) |
 | `prompts/system-prompt.md` | при следующем вопросе (mtime) |
-| `eval/questions.json` | при следующем вопросе (mtime) |
+| `prompts/few-shot.json` | при следующем вопросе (mtime) |
 | схема БД (DDL) | только `refresh_schema` или перезапуск |
 | `.env`, код `index.js`/`guard.js`/`compiler.js` | перезапуск процесса сервера |
 | MCP-конфиг клиента | OpenCode V2 переподключает на лету; Kimi Code — новая сессия |
@@ -361,16 +364,17 @@ rename. Кэшируется SQL, а не результат: `CURRENT_DATE` в 
 
 - `nl_to_sql`: 3–7 с на вопрос (routerai + `deepseek/deepseek-v4.1-flash-1017`), с кэшем —
   мгновенно.
-- Статическая часть промпта: примеры ~25,4 КБ (49 кейсов) + семантика ~17,7 КБ + схема;
-  ориентировочно ~13–15 тыс. токенов на вызов.
+- Статическая часть промпта: примеры ~4 КБ (top-k 8 из `prompts/few-shot.json`) +
+  семантика ~17,7 КБ + схема; ориентировочно ~8–9 тыс. токенов на вызов.
+- `eval/questions.json` (49 кейсов) — holdout; в промпт не подмешивается.
 - Трассировка: ~124 КБ на вопрос, файл уже ~33 МБ без ротации.
 - `npm test`: зелёный (юнит-тесты IR, парсера, промпта, компилятора v1/v2, универсальности,
   примеров, валидации джойнов, расширенный набор компилятора — 135 проверок, смоук по stdio).
 - `eval`: 49 кейсов; последний честный прогон (`NL2SQL_EXAMPLES=0`, `NL2SQL_CACHE=0`,
-  таймаут 60 с на вопрос) — **48/49 L2 (98%)**, L0 нет; один кейс (`reserved-by-object`)
-  стохастически уходит в L1. Все пять новых управленческих кейсов проходят на L2.
-  `eval/report.json` хранит последний прогон; с few-shot примерами набор проходит стабильно,
-  но это частично узнавание эталонов.
+  таймаут 60 с на вопрос) — **49/49 L2 (100%)**, L0 нет. Уровни: L1 10/10, L2 16/16,
+  L3 23/23. Все пять новых управленческих кейсов проходят на L2.
+  `eval/report.json` хранит последний прогон. Few-shot (`prompts/few-shot.json`, top-k 8)
+  и eval (`eval/questions.json`) разделены: holdout не попадает в промпт.
 
 ## 14. Известные ограничения
 

@@ -1,0 +1,62 @@
+[
+  {
+    "level": 1,
+    "question": "Выручка по каналам продаж за 2025 год в млн рублей, один знак",
+    "reference_sql": "SELECT c.name AS channel, round(sum(s.price) / 1e6, 1) AS revenue_mln FROM sales s JOIN channels c ON c.channel_id = s.channel_id WHERE s.sale_date >= DATE '2025-01-01' AND s.sale_date < DATE '2026-01-01' GROUP BY c.name ORDER BY revenue_mln DESC"
+  },
+  {
+    "level": 1,
+    "question": "Число сделок по кварталам 2026 года",
+    "reference_sql": "SELECT extract(quarter FROM s.sale_date)::int AS quarter, count(*) AS deals FROM sales s WHERE s.sale_date >= DATE '2026-01-01' AND s.sale_date < DATE '2027-01-01' GROUP BY 1 ORDER BY 1"
+  },
+  {
+    "level": 1,
+    "question": "Свободные квартиры по типам квартир (студия, 1к, 2к, 3к)",
+    "reference_sql": "SELECT (CASE u.rooms WHEN 0 THEN 'Студия' WHEN 1 THEN '1к' WHEN 2 THEN '2к' ELSE '3к' END) AS rooms_label, count(*) FILTER (WHERE u.status = 'available') AS available_units FROM units u GROUP BY u.rooms ORDER BY u.rooms"
+  },
+  {
+    "level": 2,
+    "question": "План и факт выручки по корпусам за 2025 год в млн рублей",
+    "reference_sql": "WITH plan AS (SELECT sp.building_id, sum(sp.plan_revenue) AS plan_rev FROM sales_plan sp WHERE sp.month >= DATE '2025-01-01' AND sp.month < DATE '2026-01-01' GROUP BY sp.building_id), fact AS (SELECT u.building_id, sum(s.price) AS fact_rev FROM sales s JOIN units u ON u.unit_id = s.unit_id WHERE s.sale_date >= DATE '2025-01-01' AND s.sale_date < DATE '2026-01-01' GROUP BY u.building_id) SELECT o.name || ' ' || b.name AS building, round(coalesce(p.plan_rev, 0) / 1e6, 1) AS plan_mln, round(coalesce(f.fact_rev, 0) / 1e6, 1) AS fact_mln FROM buildings b JOIN objects o ON o.object_id = b.object_id LEFT JOIN plan p ON p.building_id = b.building_id LEFT JOIN fact f ON f.building_id = b.building_id ORDER BY building"
+  },
+  {
+    "level": 2,
+    "question": "Процент выполнения плана продаж по корпусам за 2025 год, один знак",
+    "reference_sql": "WITH plan AS (SELECT sp.building_id, sum(sp.plan_revenue) AS plan_rev FROM sales_plan sp WHERE sp.month >= DATE '2025-01-01' AND sp.month < DATE '2026-01-01' GROUP BY sp.building_id), fact AS (SELECT u.building_id, sum(s.price) AS fact_rev FROM sales s JOIN units u ON u.unit_id = s.unit_id WHERE s.sale_date >= DATE '2025-01-01' AND s.sale_date < DATE '2026-01-01' GROUP BY u.building_id) SELECT o.name || ' ' || b.name AS building, round(100 * coalesce(f.fact_rev, 0) / p.plan_rev, 1) AS completion_pct FROM buildings b JOIN objects o ON o.object_id = b.object_id JOIN plan p ON p.building_id = b.building_id LEFT JOIN fact f ON f.building_id = b.building_id WHERE p.plan_rev > 0 ORDER BY completion_pct ASC"
+  },
+  {
+    "level": 2,
+    "question": "Доля ипотечных сделок по каналам за 2025 год в процентах, один знак",
+    "reference_sql": "SELECT c.name AS channel, round(100.0 * count(*) FILTER (WHERE s.mortgage) / NULLIF(count(*), 0), 1) AS mortgage_pct FROM sales s JOIN channels c ON c.channel_id = s.channel_id WHERE s.sale_date >= DATE '2025-01-01' AND s.sale_date < DATE '2026-01-01' GROUP BY c.name ORDER BY mortgage_pct DESC"
+  },
+  {
+    "level": 2,
+    "question": "Средняя скидка по каналам продаж за 2025 год в процентах, один знак",
+    "reference_sql": "SELECT c.name AS channel, round(avg(s.discount_pct), 1) AS avg_discount_pct FROM sales s JOIN channels c ON c.channel_id = s.channel_id WHERE s.sale_date >= DATE '2025-01-01' AND s.sale_date < DATE '2026-01-01' GROUP BY c.name ORDER BY avg_discount_pct DESC"
+  },
+  {
+    "level": 2,
+    "question": "Доля отменённых броней по объектам за 2025 год в процентах, один знак",
+    "reference_sql": "SELECT o.name AS object, round(100.0 * count(*) FILTER (WHERE r.status = 'cancelled') / NULLIF(count(*), 0), 1) AS cancelled_pct FROM reservations r JOIN units u ON u.unit_id = r.unit_id JOIN buildings b ON b.building_id = u.building_id JOIN objects o ON o.object_id = b.object_id WHERE r.reserved_at >= DATE '2025-01-01' AND r.reserved_at < DATE '2026-01-01' GROUP BY o.name ORDER BY cancelled_pct DESC"
+  },
+  {
+    "level": 2,
+    "question": "Медианный срок продажи квартир по каналам за 2026 год в днях, один знак",
+    "reference_sql": "SELECT c.name AS channel, round((percentile_cont(0.5) WITHIN GROUP (ORDER BY s.sale_date - u.listed_at))::numeric, 1) AS median_days FROM sales s JOIN units u ON u.unit_id = s.unit_id JOIN channels c ON c.channel_id = s.channel_id WHERE s.sale_date >= DATE '2026-01-01' AND s.sale_date < DATE '2027-01-01' GROUP BY c.name ORDER BY median_days"
+  },
+  {
+    "level": 2,
+    "question": "Чистый денежный поток по объектам за 2025 год в млн рублей, один знак",
+    "reference_sql": "SELECT o.name AS object, round((coalesce(sum(cf.fact_income), 0) - coalesce(sum(cf.fact_outcome), 0)) / 1e6, 1) AS net_cash_flow_mln FROM cashflow cf JOIN objects o ON o.object_id = cf.object_id WHERE cf.month >= DATE '2025-01-01' AND cf.month < DATE '2026-01-01' GROUP BY o.name ORDER BY object"
+  },
+  {
+    "level": 2,
+    "question": "Средняя текущая готовность корпусов по объектам в процентах, один знак",
+    "reference_sql": "WITH snap AS (SELECT DISTINCT ON (p.building_id) p.building_id, p.fact_pct FROM construction_progress p ORDER BY p.building_id, p.month DESC) SELECT o.name AS object, round(avg(s.fact_pct), 1) AS avg_readiness_pct FROM snap s JOIN buildings b ON b.building_id = s.building_id JOIN objects o ON o.object_id = b.object_id GROUP BY o.name ORDER BY object"
+  },
+  {
+    "level": 3,
+    "question": "Топ-5 корпусов по выручке за 2025 год с названием объекта",
+    "reference_sql": "SELECT o.name || ' ' || b.name AS building, round(sum(s.price) / 1e6, 1) AS revenue_mln FROM sales s JOIN units u ON u.unit_id = s.unit_id JOIN buildings b ON b.building_id = u.building_id JOIN objects o ON o.object_id = b.object_id WHERE s.sale_date >= DATE '2025-01-01' AND s.sale_date < DATE '2026-01-01' GROUP BY o.name, b.name ORDER BY revenue_mln DESC LIMIT 5"
+  }
+]

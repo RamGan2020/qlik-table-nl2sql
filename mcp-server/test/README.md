@@ -18,8 +18,8 @@
 - **`prompt.js`** — подстановка `${schemaText}`, `${semanticSection}`, `${examplesSection}`
   и hot-reload промпта. Запускать после правок `prompts/system-prompt.md`.
 
-- **`examples.js`** — загрузчик few-shot из `eval/questions.json`: битый JSON, mtime,
-  сортировка. Запускать после правок `eval/questions.json` или `src/examples.js`.
+- **`examples.js`** — загрузчик few-shot из `prompts/few-shot.json` и top-k отбор: битый JSON,
+  mtime, релевантность. Запускать после правок `prompts/few-shot.json` или `src/examples.js`.
 
 - **`validate-joins.js`** — legacy-валидатор SQL и связей (`src/validate.js`, не на IR-пути).
   Запускать только при правках этого модуля или его правил.
