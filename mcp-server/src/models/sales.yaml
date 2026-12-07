@@ -41,6 +41,12 @@ dimensions:
     sql: "units.rooms"
     requires_join: ["units"]
     synonyms: ["комнатность", "студия/1к/2к/3к"]
+  - name: rooms_label
+    label: "Тип квартиры"
+    type: string
+    sql: "CASE units.rooms WHEN 0 THEN 'Студия' WHEN 1 THEN '1к' WHEN 2 THEN '2к' ELSE '3к' END"
+    requires_join: ["units"]
+    synonyms: ["тип квартиры", "тип квартир", "категория квартиры"]
   - name: floor
     label: "Этаж"
     type: integer

@@ -33,6 +33,11 @@ dimensions:
     type: integer
     synonyms: ["комнатность", "студия/1к/2к/3к"]
     notes: "0 = студия, 1 = однокомнатная, 2 = двухкомнатная, 3 = трёхкомнатная. Вопрос про студии — фильтр rooms = 0."
+  - name: rooms_label
+    label: "Тип квартиры"
+    type: string
+    sql: "CASE units.rooms WHEN 0 THEN 'Студия' WHEN 1 THEN '1к' WHEN 2 THEN '2к' ELSE '3к' END"
+    synonyms: ["тип квартиры", "тип квартир", "категория квартиры"]
   - name: area
     label: "Площадь, кв. м"
     type: decimal

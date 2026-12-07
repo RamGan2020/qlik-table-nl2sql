@@ -454,6 +454,69 @@ const customersModel = {
   }, 'разными snapshot_key');
 }
 
+// ---------- оконный агрегат во внешнем select без group_by ----------
+
+{
+  const plan = {
+    with: [{
+      name: 'agg',
+      from: 'sales',
+      select: [
+        { ref: 'object', alias: 'object' },
+        { ref: 'channel', alias: 'channel' },
+        { ref: 'deals', alias: 'deals' },
+      ],
+      where: [
+        { ref: 'sale_date', op: '>=', value: '2026-01-01' },
+        { ref: 'sale_date', op: '<', value: '2027-01-01' },
+      ],
+      group_by: ['object', 'channel'],
+    }],
+    select: [
+      { cte: 'agg', col: 'object', alias: 'object' },
+      { cte: 'agg', col: 'channel', alias: 'channel' },
+      { cte: 'agg', col: 'deals', alias: 'deals' },
+      {
+        expr: {
+          op: '*',
+          a: 100,
+          b: {
+            op: '/',
+            a: { cte: 'agg', col: 'deals' },
+            b: {
+              fn: 'sum',
+              args: [{ cte: 'agg', col: 'deals' }],
+              over: { partition_by: [{ cte: 'agg', col: 'object' }] },
+            },
+          },
+        },
+        alias: 'channel_share_pct',
+        round: 1,
+      },
+      {
+        expr: {
+          fn: 'rank',
+          over: {
+            partition_by: [{ cte: 'agg', col: 'object' }],
+            order_by: [{ expr: { cte: 'agg', col: 'deals' }, dir: 'desc' }],
+          },
+        },
+        alias: 'rank_in_object',
+      },
+    ],
+    order_by: [{ alias: 'object', dir: 'asc' }, { alias: 'rank_in_object', dir: 'asc' }],
+  };
+  const sql = compiles('оконный агрегат без group_by', semantic, plan, [
+    'SUM(agg.deals) OVER (PARTITION BY agg.object)',
+    'RANK() OVER',
+  ]);
+  if (sql) {
+    const outer = sql.slice(sql.indexOf('FROM agg'));
+    check('оконный агрегат: внешний без GROUP BY', !/GROUP BY/.test(outer), sql);
+    await executes('оконный агрегат без group_by', sql);
+  }
+}
+
 // ---------- CTE с именем физической таблицы ----------
 
 {
@@ -540,6 +603,52 @@ const customersModel = {
     order_by: [{ alias: 'object', dir: 'asc' }],
   }, ['AVG(s.sale_date - u.listed_at)']);
   if (sql) await executes('среднее время продажи по объектам', sql);
+}
+
+// ---------- деление: numeric, а не целочисленное ----------
+
+{
+  const plan = {
+    from: 'sales',
+    select: [{ expr: { op: '/', a: { ref: 'deals' }, b: 3 }, alias: 'rate', round: 2 }],
+    where: [
+      { ref: 'sale_date', op: '>=', value: '2026-01-01' },
+      { ref: 'sale_date', op: '<', value: '2027-01-01' },
+    ],
+  };
+  const sql = compiles('деление numeric', semantic, plan, []);
+  if (sql) {
+    check('деление: numeric-приведение', /numeric|decimal/i.test(sql), sql);
+    const rows = await executes('деление numeric', sql);
+    if (rows) check('деление: не целочисленное', !Number.isInteger(Number(rows[0].rate)), String(rows[0].rate));
+  }
+}
+
+// ---------- rooms_label ----------
+
+{
+  const sql = compiles('тип квартиры текстом', semantic, {
+    from: 'sales',
+    select: [
+      { ref: 'object', alias: 'object' },
+      { ref: 'rooms_label', alias: 'rooms_label' },
+      { ref: 'deals', alias: 'deals' },
+    ],
+    where: [
+      { ref: 'sale_date', op: '>=', value: '2026-01-01' },
+      { ref: 'sale_date', op: '<', value: '2027-01-01' },
+    ],
+    group_by: ['object', 'rooms_label'],
+    order_by: [{ alias: 'object', dir: 'asc' }, { alias: 'rooms_label', dir: 'asc' }],
+  }, ['CASE']);
+  if (sql) {
+    const rows = await executes('тип квартиры текстом', sql);
+    if (rows) {
+      check('rooms_label: текстовые значения',
+        rows.every((r) => ['Студия', '1к', '2к', '3к'].includes(r.rooms_label)),
+        JSON.stringify(rows.slice(0, 3)));
+    }
+  }
 }
 
 // ---------- арифметика периодов ----------

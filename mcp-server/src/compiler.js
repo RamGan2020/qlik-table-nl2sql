@@ -220,12 +220,14 @@ const AGGREGATE_FNS = new Set([
   'sum', 'avg', 'min', 'max', 'count', 'count_distinct', 'percentile_cont', 'percentile_disc',
 ]);
 
-/** Содержит ли выражение агрегат (для проверки полноты group_by). */
+/** Содержит ли выражение агрегат, требующий GROUP BY (оконные функции — нет). */
 function exprHasAggregate(e) {
   if (typeof e !== 'object' || e === null) return false;
   if ('op' in e) return exprHasAggregate(e.a) || exprHasAggregate(e.b);
   if ('fn' in e) {
-    if (AGGREGATE_FNS.has(e.fn)) return true;
+    // SUM(...) OVER (...) не схлопывает строки и не требует GROUP BY;
+    // обычные агрегаты внутри аргументов/ORDER BY по-прежнему учитываем.
+    if (AGGREGATE_FNS.has(e.fn) && !e.over) return true;
     if ((e.args ?? []).some(exprHasAggregate)) return true;
     if ((e.over?.order_by ?? []).some((o) => exprHasAggregate(o.expr))) return true;
   }
@@ -325,8 +327,10 @@ function renderExpr(e, ctx) {
   if ('op' in e) {
     const a = renderExpr(e.a, ctx);
     const b = renderExpr(e.b, ctx);
-    // знаменатель защищаем от деления на ноль: x/NULL -> NULL вместо ошибки
-    if (e.op === '/') return `(${a}) / NULLIF((${b}), 0)`;
+    // знаменатель защищаем от деления на ноль: x/NULL -> NULL вместо ошибки.
+    // Числитель приводим к numeric: иначе bigint/bigint в PostgreSQL делится
+    // нацело (20/3 = 6), и метрики вроде темпа или конверсии занижаются.
+    if (e.op === '/') return `(${a})::numeric / NULLIF((${b}), 0)`;
     return `(${a}) ${e.op} (${b})`;
   }
   if ('fn' in e) {

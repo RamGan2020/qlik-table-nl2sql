@@ -34,6 +34,11 @@ const LEVEL = flag('level');
 const ONLY = flag('only');
 const LIMIT = Number(flag('limit', 0));
 const MIN_SCORE = Number(flag('min-score', 80));
+// Таймаут одного nl_to_sql; по умолчанию 60 секунд, переопределяется EVAL_LLM_TIMEOUT.
+const LLM_TIMEOUT = (() => {
+  const v = Number(process.env.EVAL_LLM_TIMEOUT ?? 60000);
+  return Number.isFinite(v) && v > 0 ? v : 60000;
+})();
 
 let selected = cases;
 if (LEVEL) selected = selected.filter((c) => c.level === Number(LEVEL));
@@ -245,7 +250,7 @@ try {
     process.stdout.write(`[${i + 1}/${selected.length}] ${c.id} ... `);
 
     try {
-      const nl = await callTool('nl_to_sql', { question: c.question }, 180000);
+      const nl = await callTool('nl_to_sql', { question: c.question }, LLM_TIMEOUT);
       if (nl.isError) {
         rec.level_passed = 'L0';
         rec.error = nl.content[0].text;
