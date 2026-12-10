@@ -11,8 +11,46 @@ MCP-сервер: вопрос на естественном языке (рус�
 | `nl_to_sql` | вопрос на русском, напр. «Продажи по каналам за 2026 год» | `{ "sql": "...", "explanation": "..." }` (SQL не выполняется) |
 | `execute_sql` | одиночный `SELECT` (допускается `WITH`) | колонки + строки результата (максимум `MAX_ROWS`, по умолчанию 1000) |
 | `refresh_schema` | — | перечитывает структуру таблиц из БД (вызывать после изменений DDL) |
+| `list_scenarios` | — | список YAML-сценариев: id, название, описание, параметры |
+| `run_scenario` | `id` + `params` | выполняет сценарий, пишет HTML-отчёт в `reports/`, возвращает путь, KPI, рекомендации и данные |
 
 Схема БД сервер получает сам: при старте интроспекция `information_schema` + число строк по каждой таблице. Если БД недоступна — использует зашитую статичную схему.
+
+### Сценарии и HTML-отчёты
+
+`scenarios/*.yaml` — готовые отчёты: **вопросы к данным на естественном языке**, контракт колонок, KPI, графики, таблицы и правила рекомендаций. SQL в сценарии не пишется: его генерирует тот же конвейер `nl_to_sql` (LLM → IR → компилятор → guard) и выполняет read-only.
+
+Для регулярных отчётов планы утверждаются один раз и сохраняются в `scenarios/<id>.lock.yaml`. Тогда `run_scenario` компилирует утверждённый IR-план без LLM: быстро, воспроизводимо и без зависимости от модели. Lock привязан к параметрам, версии компилятора, семантике и отпечаткам вопросов; при изменениях сервер требует переутвердить план.
+
+1. `list_scenarios` — сценарии, параметры и `lockedParams` (для каких параметров есть планы).
+2. `run_scenario` с `{"id":"sales-review","params":{"year":2026}}` — выполнить сценарий.
+3. Открыть `mcp-server/reports/sales-review-2026-....html`.
+
+HTML автономный: inline CSS, SVG-графики, таблицы, рекомендации, вопросы, источник SQL, IR-план и SQL под спойлером. Внешние CDN и клиентский JS не нужны. Рекомендации считаются детерминированными правилами из YAML, а не генерируются LLM. Формат сценария — в [`scenarios/README.md`](scenarios/README.md).
+
+Запуск из терминала:
+
+```bash
+cd mcp-server
+node scripts/run-scenario.js --list
+node scripts/run-scenario.js sales-review --year 2026
+node scripts/run-scenario.js sales-review --year 2026 --dry-run       # планы и SQL без выполнения
+node scripts/run-scenario.js sales-review --year 2026 --approve-plan  # утвердить планы в lock
+node scripts/run-scenario.js sales-review --year 2026 --json          # полный JSON-ответ
+node scripts/run-scenario.js sales-review --year 2026 --reports-dir ./reports
+```
+
+Сценарный eval проверяет утверждённые планы и цифры без LLM:
+
+```bash
+node test/scenario-eval.js
+```
+
+То же через npm:
+
+```bash
+npm run scenario -- sales-review --year 2026
+```
 
 ## Как пользоваться (пошагово)
 
@@ -243,6 +281,7 @@ mcp-server/
   src/
     index.js           — MCP-сервер (stdio), инструменты, pool подключений
     llm.js             — клиент Moonshot + системный промпт (ответ = план IR) + разбор JSON
+    nl2sql.js          — переиспользуемый NL→SQL конвейер (вопрос → план → SQL), кэш, ретраи
     ir.js              — строгая zod-схема плана и его валидация
     compiler.js        — детерминированная компиляция плана в SQL через @polyglot-sql/sdk
     cache.js           — файл-кэш «вопрос -> SQL» (детерминированность повторных ответов)
@@ -250,19 +289,26 @@ mcp-server/
     schema.js          — интроспекция схемы + статичный fallback
     semantic.js        — загрузка YAML-моделей + рендер семантического ядра
     examples.js        — few-shot примеры «вопрос -> SQL» из prompts/few-shot.json, top-k для промпта
+    scenarios.js       — загрузка/валидация YAML-сценариев, выполнение, рекомендации
+    report.js          — рендер автономного HTML: KPI, SVG-графики, таблицы, рекомендации
     validate.js        — пост-валидация свободного SQL (не используется на IR-пути; сохранена для fallback)
     models/*.yaml      — модели таблиц: измерения (sql/requires_join/domain), меры, синонимы
     relationships.yaml — реестр связей для JOIN
     guard.js           — read-only проверка SQL
   prompts/system-prompt.md — системный промпт nl_to_sql (редактируется без перезапуска)
   prompts/few-shot.json   — few-shot примеры для промпта (top-k 8, holdout отдельно)
+  scenarios/*.yaml        — готовые сценарии отчётов (sales-review и новые)
+  scenarios/README.md     — формат сценариев и правила рекомендаций
+  reports/                — сгенерированные HTML-отчёты (gitignored)
   test/ir.js             — юнит-тест схемы IR (src/ir.js)
   test/prompt.js         — юнит-тест системного промпта: подстановка токенов (без БД и LLM)
   test/compiler.js       — юнит-тест компилятора: детерминизм, отказы, выполнение на БД
   test/compiler-universal.js — универсальность: авто-алиасы новых таблиц, защита от fanout
   test/examples.js       — юнит-тест few-shot загрузчика (без БД и LLM)
+  test/scenario.js       — тест YAML-сценария: запросы, рекомендации, HTML (нужна БД)
   test/validate-joins.js — юнит-тест пост-валидации джойнов (модуль не на IR-пути)
   test/smoke.js — смоук-тест через stdio (JSON-RPC)
   test/e2e.js   — end-to-end: вопрос -> SQL -> выполнение (нужен ключ в .env)
   scripts/check-models.js — линт семантического ядра без LLM: поля, синонимы, парсинг SQL, домена против БД
+  scripts/run-scenario.js — CLI запуска YAML-сценария и генерации HTML-отчёта
 ```

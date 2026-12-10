@@ -1,0 +1,174 @@
+id: sales-review
+title: "Обзор продаж и рекомендации"
+description: "Ключевые показатели продаж, каналы, помесячная динамика, план/факт по объектам, запас квартир и автоматические рекомендации по удержанию и росту продаж."
+params:
+  year:
+    type: integer
+    default: 2026
+    min: 2020
+    max: 2035
+
+# Запросы описываются на естественном языке. SQL генерирует тот же конвейер,
+# что и nl_to_sql (LLM -> IR -> компилятор), и выполняет read-only.
+# columns — контракт результата: алиас и его смысл. Сервер добавляет его к
+# вопросу для LLM и проверяет, что результат содержит ровно эти колонки.
+queries:
+  - id: kpi
+    question: >-
+      За {{year}} год одной строкой: выручка в млн рублей, число сделок,
+      средний чек в млн рублей, средний срок продажи квартиры в днях,
+      план выручки в млн рублей и процент выполнения плана.
+    columns:
+      revenue_mln: "выручка за период, млн рублей"
+      deals: "число сделок"
+      avg_check_mln: "средний чек, млн рублей"
+      avg_days: "средний срок продажи квартиры, дней"
+      plan_mln: "план выручки, млн рублей"
+      completion_pct: "выполнение плана, %"
+
+  - id: by_channel
+    question: >-
+      По каналам продаж за {{year}} год: выручка в млн рублей,
+      число сделок, средний срок продажи квартиры в днях,
+      доля ипотечных сделок в процентах, план выручки в млн рублей
+      и процент выполнения плана. Отсортируй по выручке по убыванию.
+    columns:
+      channel: "название канала продаж"
+      revenue_mln: "выручка, млн рублей"
+      deals: "число сделок"
+      avg_days: "средний срок продажи квартиры, дней"
+      mortgage_pct: "доля ипотечных сделок, %"
+      plan_mln: "план выручки, млн рублей"
+      completion_pct: "выполнение плана, %"
+
+  - id: monthly
+    question: >-
+      Помесячная выручка за {{year}} год: месяц в формате YYYY-MM,
+      выручка в млн рублей с одним знаком и число сделок.
+      Отсортируй по месяцу.
+    columns:
+      month: "месяц в формате YYYY-MM"
+      revenue_mln: "выручка, млн рублей"
+      deals: "число сделок"
+
+  - id: plan_fact
+    question: >-
+      План и факт выручки по объектам за {{year}} год в млн рублей с одним знаком
+      и процент выполнения плана.
+      Отсортируй по факту по убыванию.
+    columns:
+      object: "название объекта (ЖК)"
+      plan_mln: "план выручки, млн рублей"
+      fact_mln: "факт выручки, млн рублей"
+      completion_pct: "выполнение плана, %"
+
+  - id: inventory
+    question: >-
+      По каждому ЖК: сколько свободных квартир, сколько продано
+      за последние 90 дней, средний темп продаж в месяц
+      и на сколько месяцев хватит свободного остатка при текущем темпе.
+      Отсортируй по запасу месяцев по убыванию, объекты без продаж — в конце.
+    columns:
+      object: "название объекта (ЖК)"
+      available_units: "свободных квартир"
+      sold_90d: "продано за последние 90 дней"
+      pace_per_month: "средний темп продаж, квартир в месяц"
+      months_of_supply: "запас свободных квартир, месяцев"
+
+kpis:
+  - label: "Выручка, млн ₽"
+    query: kpi
+    field: revenue_mln
+  - label: "Сделок"
+    query: kpi
+    field: deals
+  - label: "Средний чек, млн ₽"
+    query: kpi
+    field: avg_check_mln
+  - label: "Средний срок продажи, дней"
+    query: kpi
+    field: avg_days
+  - label: "План, млн ₽"
+    query: kpi
+    field: plan_mln
+  - label: "Выполнение плана, %"
+    query: kpi
+    field: completion_pct
+
+charts:
+  - id: revenue_by_channel
+    type: bar
+    title: "Выручка по каналам продаж"
+    query: by_channel
+    x: channel
+    y: revenue_mln
+    unit: "млн ₽"
+  - id: monthly_revenue
+    type: line
+    title: "Выручка по месяцам"
+    query: monthly
+    x: month
+    y: revenue_mln
+    unit: "млн ₽"
+  - id: inventory_months
+    type: bar
+    title: "Запас квартир, месяцев"
+    query: inventory
+    x: object
+    y: months_of_supply
+    unit: "мес."
+
+tables:
+  - id: by_channel
+    title: "Каналы продаж"
+    query: by_channel
+  - id: plan_fact
+    title: "План и факт по объектам"
+    query: plan_fact
+  - id: inventory
+    title: "Остаток и скорость продаж"
+    query: inventory
+
+recommendations:
+  - id: plan_gap
+    title: "Каналы ниже плана"
+    query: by_channel
+    severity: high
+    where:
+      field: completion_pct
+      op: "<"
+      value: 90
+    text: "Канал {{channel}}: выполнение плана {{completion_pct}}%. Проверить воронку канала и активность менеджеров."
+    limit: 3
+  - id: high_inventory
+    title: "Высокий запас квартир"
+    query: inventory
+    severity: high
+    where:
+      field: months_of_supply
+      op: ">"
+      value: 12
+    text: "{{object}}: запаса {{months_of_supply}} мес. при темпе последних 90 дней. Пересмотреть вывод лотов и стимулировать спрос."
+    limit: 2
+  - id: slow_channels
+    title: "Медленные каналы"
+    query: by_channel
+    severity: medium
+    where:
+      field: avg_days
+      op: ">"
+      value: 200
+    text: "{{channel}}: средний срок продажи {{avg_days}} дней. Разобрать причины задержек и воронку канала."
+    limit: 2
+  - id: low_mortgage
+    title: "Низкая доля ипотеки"
+    query: by_channel
+    severity: info
+    where:
+      field: mortgage_pct
+      op: "<"
+      value: 30
+    text: "{{channel}}: доля ипотеки {{mortgage_pct}}%. Проверить условия банков-партнёров и помощь с одобрением."
+    limit: 2
+
+maxRecommendations: 5

@@ -52,6 +52,15 @@ node test/validate-joins.js
 - **`compiler-extended.js`** — расширенный набор (119 проверок): фильтры, окна, union,
   роли/self-join, срезы, время продажи. **Основной прогон после любых правок компилятора.**
 
+- **`scenario.js`** — YAML-сценарий с вопросами на естественном языке: параметры, `columns`,
+  подставной NL→SQL resolver (без LLM), рекомендации, strict-проверка колонок, inline/lock
+  планы и HTML-отчёт.
+  Запускать после правок `scenarios/`, `src/scenarios.js`, `src/nl2sql.js` или `src/report.js`.
+
+- **`scenario-eval.js`** — сценарный eval: запускает только утверждённые планы из lock-файла
+  и сверяет KPI, строки и рекомендации с `eval/scenarios/sales-review-2026.json`. LLM не
+  вызывает. Запускать после изменения сценария, lock-файла, компилятора или данных.
+
 - **`smoke.js`** — MCP-хендшейк по stdio, `tools/list`, guard, `refresh_schema`, отказ `DELETE`.
   Запускать после правок `index.js`, `guard.js` или схем инструментов.
 
@@ -82,6 +91,11 @@ node test/e2e.js "За какое среднее время продается �
 Запускать после правок промпта или моделей, когда нужно проверить «как пользователь».
 В `npm test` не входит: дороже и медленнее юнит-тестов.
 
+- **Живой сценарий** — `node scripts/run-scenario.js sales-review --year 2026`.
+  Без lock-файла прогоняет вопросы через LLM и формирует HTML; требует ключ и БД.
+  С утверждённым lock-файлом LLM не вызывает. `scenario.js` в `npm test` использует
+  подставной resolver и LLM не вызывает, `scenario-eval.js` — только lock.
+
 ---
 
 ## Что запускать в зависимости от изменений
@@ -89,6 +103,9 @@ node test/e2e.js "За какое среднее время продается �
 - **Правил код компилятора или IR** → `npm test`.
 - **Правил YAML-модели, связи, seed или schema** →
   `npm run check-models -- --require-db`, затем `npm test`, затем `npm run eval:check-refs`.
+- **Правил сценарии или HTML-шаблон** → `npm test` (`scenario.js`, `scenario-eval.js`),
+  затем `run_scenario` и визуально проверить файл в `reports/`. После правок вопроса или
+  `columns` переутвердить планы: `node scripts/run-scenario.js <id> --approve-plan`.
 - **Правил промпт, примеры или компилятор** →
   `npm test`, затем eval в честном режиме (см. ниже).
 - **Проверяешь пользовательский сценарий** → `node test/e2e.js "вопрос"`.

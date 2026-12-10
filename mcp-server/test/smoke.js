@@ -1,6 +1,7 @@
 // Смоук-тест MCP-сервера через stdio (newline-delimited JSON-RPC).
 // Проверяет: initialize, список инструментов, execute_sql (SELECT + отказ от DELETE),
-// nl_to_sql без ключа (ожидается понятная ошибка), refresh_schema.
+// nl_to_sql без ключа (ожидается понятная ошибка), list_scenarios с lockedParams,
+// run_scenario по утверждённому lock-файлу без ключа LLM, refresh_schema.
 
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -71,8 +72,8 @@ try {
 
   const tools = await send('tools/list');
   const names = (tools.result?.tools ?? []).map((t) => t.name).sort();
-  check('tools/list содержит 3 инструмента',
-    names.join(',') === 'execute_sql,nl_to_sql,refresh_schema', names.join(','));
+  check('tools/list содержит 5 инструментов',
+    names.join(',') === 'execute_sql,list_scenarios,nl_to_sql,refresh_schema,run_scenario', names.join(','));
 
   const sel = await send('tools/call', {
     name: 'execute_sql',
@@ -101,6 +102,23 @@ try {
   check('nl_to_sql без ключа -> понятная ошибка',
     nl.result?.isError === true && /MOONSHOT_API_KEY/.test(nl.result?.content?.[0]?.text ?? ''),
     JSON.stringify(nl.result).slice(0, 200));
+
+  const ls = await send('tools/call', { name: 'list_scenarios', arguments: {} });
+  const sales = ls.result?.structuredContent?.scenarios?.find((s) => s.id === 'sales-review');
+  check('list_scenarios: sales-review и lockedParams',
+    Boolean(sales) && JSON.stringify(sales.lockedParams) === JSON.stringify([{ year: 2026 }]),
+    JSON.stringify(sales));
+
+  const run = await send('tools/call', {
+    name: 'run_scenario',
+    arguments: { id: 'sales-review', params: { year: 2026 } },
+  });
+  check('run_scenario по lock без ключа',
+    run.result?.isError !== true && run.result?.structuredContent?.queries?.kpi?.source === 'approved-plan',
+    JSON.stringify(run.result).slice(0, 300));
+  check('run_scenario: HTML создан без LLM',
+    (run.result?.structuredContent?.htmlBytes ?? 0) > 5000,
+    JSON.stringify(run.result).slice(0, 300));
 
   const rs = await send('tools/call', { name: 'refresh_schema', arguments: {} });
   check('refresh_schema', typeof rs.result?.structuredContent?.schema === 'string' && rs.result.structuredContent.schema.includes('TABLE'));

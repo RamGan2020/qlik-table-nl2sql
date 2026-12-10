@@ -11,74 +11,32 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 import { normalizeReadOnly } from './guard.js';
-import { loadSchemaColumns, loadSchemaText } from './schema.js';
-import { createSemanticLoader, renderSemanticBlock } from './semantic.js';
-import { callNlToSql, getSystemPromptTemplate } from './llm.js';
-import { parsePlan } from './ir.js';
-import { compilePlan, COMPILER_VERSION } from './compiler.js';
-import { createCache } from './cache.js';
-import { initTrace, traceStep } from './trace.js';
-import { createExamplesLoader, renderExamplesBlock } from './examples.js';
+import { initTrace } from './trace.js';
+import { listScenarios, runScenario } from './scenarios.js';
+import { buildNlToSqlRuntime, loadConfig, NlToSqlError } from './nl2sql.js';
 
-// .env грузим ДО любых потребителей окружения: initTrace и createCache ниже
-// читают NL2SQL_TRACE/NL2SQL_CACHE уже на этапе инициализации модуля.
+// .env грузим ДО любых потребителей окружения: trace и кэш читают переменные
+// уже на этапе инициализации модуля.
 dotenv.config({ path: join(dirname(fileURLToPath(import.meta.url)), '../.env'), quiet: true });
 dotenv.config({ quiet: true }); // fallback: .env из cwd, не переопределяет уже заданные переменные
 
 initTrace();
 
-const cache = createCache(
-  process.env.NL2SQL_CACHE && process.env.NL2SQL_CACHE !== '0'
-    ? process.env.NL2SQL_CACHE
-    : process.env.NL2SQL_CACHE === '0'
-      ? ''
-      : join(dirname(fileURLToPath(import.meta.url)), '../nl2sql-cache.json'),
-);
+const scenariosDir = join(dirname(fileURLToPath(import.meta.url)), '../scenarios');
+const reportsDir = join(dirname(fileURLToPath(import.meta.url)), '../reports');
 
-const envNum = (v, d) => (v === undefined || v === '' || !Number.isFinite(Number(v)) ? d : Number(v));
-
-const config = {
-  databaseUrl: process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5433/qlik_table',
-  apiKey: process.env.MOONSHOT_API_KEY ?? '',
-  baseUrl: (process.env.MOONSHOT_BASE_URL ?? 'https://api.moonshot.ai/v1').replace(/\/+$/, ''),
-  model: process.env.MOONSHOT_MODEL ?? 'kimi-k3',
-  // детерминированность по возможности: 0 снижает разброс сэмплирования (но не убирает
-  // его полностью — итоговая стабильность повторных вопросов всё равно на кэше).
-  // Coding-endpoint Kimi допускает только 1 — llm.js автоматически повторяет вызов
-  // с temperature=1, если endpoint отклонил значение из конфигурации.
-  temperature: envNum(process.env.MOONSHOT_TEMPERATURE, 0),
-  seed: envNum(process.env.MOONSHOT_SEED, 42),
-  maxRows: envNum(process.env.MAX_ROWS, 1000),
-  examplesTopK: envNum(process.env.NL2SQL_EXAMPLES_TOP_K, 8),
-};
-
+const initialConfig = loadConfig();
 const pool = new pg.Pool({
-  connectionString: config.databaseUrl,
+  connectionString: initialConfig.databaseUrl,
   max: 3,
   // read-only и таймаут на уровне каждого нового подключения (guard.js — первый слой)
   options: '-c default_transaction_read_only=on -c statement_timeout=15000',
 });
 pool.on('error', () => {}); // не падать на обрывах соединений
 
-let schemaText = '';
-let schemaCols = null; // Map<table, Set<col>> для пост-валидации сгенерированного SQL
-async function refreshSchema() {
-  schemaText = await loadSchemaText(pool);
-  schemaCols = await loadSchemaColumns(pool);
-}
-await refreshSchema();
-
-// семантическое ядро: автоперечитывание при изменении YAML-моделей (по отпечатку mtime)
-const getSemantic = createSemanticLoader(
-  join(dirname(fileURLToPath(import.meta.url)), 'models'),
-  join(dirname(fileURLToPath(import.meta.url)), 'relationships.yaml'),
-);
-
-// few-shot примеры для промпта: отдельный набор prompts/few-shot.json.
-// eval/questions.json — holdout-набор и в промпт не подмешивается.
-const getExamples = createExamplesLoader(
-  join(dirname(fileURLToPath(import.meta.url)), '../prompts/few-shot.json'),
-);
+const runtime = buildNlToSqlRuntime({ pool });
+await runtime.refreshSchema();
+const config = runtime.config;
 
 const server = new McpServer({ name: 'qlik-table-nl2sql', version: '1.0.0' });
 
@@ -106,91 +64,14 @@ server.registerTool(
     },
   },
   async ({ question }) => {
-    if (!config.apiKey) {
-      return err('Не задан MOONSHOT_API_KEY. Укажите ключ в переменной окружения или в .env.');
-    }
-    const t0 = Date.now();
-    traceStep('NL_TO_SQL: ВХОД', `question: ${question}\nmodel: ${config.model} · temperature: ${config.temperature}`);
     try {
-      const semantic = getSemantic();
-      const semanticBlock = renderSemanticBlock(semantic);
-      traceStep('СЕМАНТИЧЕСКИЙ БЛОК (подмешивается в системный промпт)', semanticBlock);
-      const examplesBlock = process.env.NL2SQL_EXAMPLES === '0'
-        ? ''
-        : renderExamplesBlock(getExamples(), question, config.examplesTopK);
-      traceStep('ПРИМЕРЫ few-shot (prompts/few-shot.json, top-k)', examplesBlock || '(выключены: NL2SQL_EXAMPLES=0)');
-      // промпт входит в ключ: правка правил инвалидирует кэш, как и правка моделей
-      const cacheKey = cache.key([
-        question, schemaText, semanticBlock, examplesBlock,
-        getSystemPromptTemplate(), config.model, config.baseUrl, COMPILER_VERSION,
-      ]);
-
-      let fromCache = false;
-      let result = cache.get(cacheKey);
-      if (result) {
-        fromCache = true;
-        traceStep('КЭШ: попадание', `ключ: ${cacheKey}\nSQL, план и пояснение взяты из кэша, LLM не вызывался`);
-      } else {
-        const materialize = (rawPlan, explanation) => {
-          const plan = parsePlan(rawPlan);
-          const sql = compilePlan(plan, semantic);
-          return { sql, plan, explanation };
-        };
-        // сеть/формат ответа: один чистый повтор вызова до перехода к ошибке
-        const callLlm = async (correction = null) => {
-          const args = {
-            apiKey: config.apiKey,
-            baseUrl: config.baseUrl,
-            model: config.model,
-            temperature: config.temperature,
-            seed: config.seed,
-            schemaText,
-            semanticBlock,
-            examplesBlock,
-            question,
-            correction,
-          };
-          try {
-            return await callNlToSql(args);
-          } catch (e1) {
-            traceStep('LLM: первый ответ не получен, повтор', e1.message);
-            return await callNlToSql(args);
-          }
-        };
-        const raw = await callLlm();
-        if (raw.unanswerable) {
-          traceStep('ПЛАН: вопрос не поддержан', raw.unanswerable);
-          return err(`Вопрос не поддержан плановым интерфейсом: ${raw.unanswerable}`);
-        }
-        try {
-          result = materialize(raw.plan, raw.explanation);
-          traceStep('ПЛАН: скомпилирован', JSON.stringify(result.plan, null, 2));
-        } catch (e) {
-          traceStep('ПЛАН: отклонён валидацией/компилятором', e.message);
-          const fixed = await callLlm({ problems: [e.message], previousPlan: raw.plan });
-          if (fixed.unanswerable) {
-            return err(`Вопрос не поддержан плановым интерфейсом: ${fixed.unanswerable}`);
-          }
-          try {
-            result = materialize(fixed.plan, fixed.explanation);
-            traceStep('ПЛАН: исправлен повтором', JSON.stringify(result.plan, null, 2));
-          } catch (e2) {
-            traceStep('ПЛАН: повтор не помог', e2.message);
-            return err(`План не скомпилировался: ${e2.message}`);
-          }
-        }
-      }
-      normalizeReadOnly(result.sql); // компилятор порождает SELECT, guard — последний рубеж
-      traceStep('GUARD (read-only)', 'ok — одиночный SELECT/WITH, без изменения данных');
-      if (!fromCache) {
-        cache.set(cacheKey, { sql: result.sql, plan: result.plan, explanation: result.explanation });
-        traceStep('КЭШ: сохранено', `ключ: ${cacheKey}\nпоследующие одинаковые вопросы получат этот же SQL без вызова LLM`);
-      }
-      const payload = { sql: result.sql, plan: result.plan, explanation: result.explanation };
-      traceStep('NL_TO_SQL: ИТОГ (возврат из инструмента)', `${JSON.stringify(payload, null, 2)}\n\nвсего ${Date.now() - t0} мс`);
-      return ok(payload);
+      const result = await runtime.ask(question);
+      return ok({ sql: result.sql, plan: result.plan, explanation: result.explanation });
     } catch (e) {
-      traceStep('NL_TO_SQL: ОШИБКА', e.message);
+      if (e instanceof NlToSqlError) {
+        if (e.kind === 'generation') return err(`Ошибка генерации SQL: ${e.message}`);
+        return err(e.message);
+      }
       return err(`Ошибка генерации SQL: ${e.message}`);
     }
   },
@@ -243,8 +124,67 @@ server.registerTool(
     inputSchema: {},
   },
   async () => {
-    await refreshSchema();
-    return ok({ schema: schemaText });
+    await runtime.refreshSchema();
+    return ok({ schema: runtime.getSchemaText() });
+  },
+);
+
+// ---------- Инструмент 4: список сценариев ----------
+
+server.registerTool(
+  'list_scenarios',
+  {
+    title: 'Список сценариев отчётов',
+    description:
+      'Возвращает доступные YAML-сценарии: id, название, описание, параметры и lockedParams — ' +
+      'для каких наборов параметров есть утверждённые планы (исполняются без LLM). ' +
+      'Используйте id в run_scenario.',
+    inputSchema: {},
+  },
+  async () => {
+    try {
+      return ok({ scenarios: listScenarios(scenariosDir) });
+    } catch (e) {
+      return err(`Не удалось загрузить сценарии: ${e.message}`);
+    }
+  },
+);
+
+// ---------- Инструмент 5: выполнить сценарий и собрать HTML ----------
+
+server.registerTool(
+  'run_scenario',
+  {
+    title: 'Выполнить сценарий и собрать HTML',
+    description:
+      'Выполняет YAML-сценарий (вопросы на естественном языке), считает KPI и рекомендации, ' +
+      'сохраняет автономную HTML-страницу с графиками и таблицами в папку reports ' +
+      'и возвращает путь к файлу, KPI, рекомендации и данные запросов. ' +
+      'Если для параметров есть утверждённый план в lock-файле, SQL собирается без LLM; ' +
+      'иначе используется NL→SQL конвейер.',
+    inputSchema: {
+      id: z.string().describe('id сценария, например sales-review'),
+      params: z
+        .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+        .optional()
+        .describe('Параметры сценария, например {"year": 2026}'),
+    },
+  },
+  async ({ id, params }) => {
+    try {
+      const result = await runScenario({
+        scenariosDir,
+        reportsDir,
+        id,
+        params,
+        pool,
+        resolveQuestion: runtime.ask,
+        getSemantic: runtime.getSemantic,
+      });
+      return ok(result);
+    } catch (e) {
+      return err(`Сценарий не выполнен: ${e.message}`);
+    }
   },
 );
 

@@ -19,7 +19,7 @@ import { parse, generate, Dialect, ast } from '@polyglot-sql/sdk';
 const PG = Dialect.PostgreSQL;
 // Версия компилятора входит в ключ кэша nl_to_sql: после правок compiler.js
 // старые «вопрос -> SQL» записи не должны возвращаться.
-export const COMPILER_VERSION = '2026-12-06.1';
+export const COMPILER_VERSION = '2026-12-10.1';
 const fragCache = new Map(); // фрагмент -> переписанный с алиасами (сбрасывается при смене карты алиасов)
 
 // Активная карта алиасов: физическая таблица -> алиас. Источник — сами модели:
@@ -454,7 +454,7 @@ function renderPeriod(v) {
   if (keys.length !== 1) {
     throw new Error(`период задаётся одним ключом {"period": "..."} , получено ${JSON.stringify(v)}`);
   }
-  const m = token.match(/^([a-z_]+)(?:([+-])(\d+)([dwmy]))?$/);
+  const m = token.match(/^([a-z][a-z0-9_]*?)(?:([+-])(\d+)([dwmy]))?$/);
   if (!m || !Object.prototype.hasOwnProperty.call(BASE_PERIODS, m[1])) {
     throw new Error(
       `неизвестный период ${JSON.stringify(token)} (доступны: ${Object.keys(BASE_PERIODS).join(', ')}; ` +

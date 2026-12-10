@@ -1,0 +1,42 @@
+{
+  "scenario": "sales-review",
+  "params": { "year": 2026 },
+  "tolerance": 0.01,
+  "queries": {
+    "kpi": {
+      "rowCount": 1,
+      "first": {
+        "revenue_mln": 467.4,
+        "deals": 52,
+        "avg_check_mln": 9,
+        "avg_days": 185.5,
+        "plan_mln": 356.6,
+        "completion_pct": 131
+      }
+    },
+    "by_channel": {
+      "rowCount": 5,
+      "first": { "channel": "Агентства недвижимости", "revenue_mln": 137.1 },
+      "last": { "channel": "Рекламные площадки", "revenue_mln": 53.1 }
+    },
+    "monthly": {
+      "rowCount": 8,
+      "first": { "month": "2026-04", "revenue_mln": 20.6 },
+      "last": { "month": "2026-11", "deals": 6 }
+    },
+    "plan_fact": {
+      "rowCount": 3,
+      "first": { "object": "ЖК «Заречный»", "fact_mln": 401.3 }
+    },
+    "inventory": {
+      "rowCount": 3,
+      "first": { "object": "ЖК «Северный парк»", "months_of_supply": 54 }
+    }
+  },
+  "recommendations": {
+    "plan_gap": ["Сайт застройщика"],
+    "high_inventory": ["Северный парк"],
+    "slow_channels": ["Рекламные площадки"],
+    "low_mortgage": ["Ипотечный брокер"]
+  }
+}

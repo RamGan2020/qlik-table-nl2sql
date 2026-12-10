@@ -1,0 +1,443 @@
+scenario: sales-review
+sets:
+  - params:
+      year: 2026
+    approvedAt: 2026-12-10T04:18:02.509Z
+    compilerVersion: 2026-12-10.1
+    semanticHash: c34117d9a375dd8a013dfdf8fd87a83bd7ae43dc2be2fc826dd18c3f2bbd109c
+    questions:
+      kpi: 185089e8f7811bdc08621f0c1c5ea51231c0bbedcbb0dc791e266f9f7676c40c
+      by_channel: 03b9cd0b4b3acf983a790d5d3b3b2ec0d02a67501b1faf6231f6b4229d9344bb
+      monthly: 7bd8193e1512c373723f13014e2ae88da38ea685b206e432215bec40a774c012
+      plan_fact: 218c0391878dc928b53d530e66c830ec1bb2f11fffd87301172bc451a6ad44c0
+      inventory: 3eded1d3ca8eb7e4bbee7249e46ab7611f9902f81b0f07fb8429c87bd04de17c
+    plans:
+      kpi:
+        with:
+          - name: fact
+            from: sales
+            select:
+              - ref: revenue
+                alias: rev
+              - ref: deals
+                alias: deals
+              - ref: avg_check
+                alias: avg_check
+              - ref: avg_days_to_sale
+                alias: avg_days
+            where:
+              - ref: sale_date
+                op: ">="
+                value: 2026-01-01
+              - ref: sale_date
+                op: <
+                value: 2027-01-01
+          - name: plan
+            from: sales_plan
+            select:
+              - ref: planned_revenue
+                alias: plan_rev
+            where:
+              - ref: month
+                op: ">="
+                value: 2026-01-01
+              - ref: month
+                op: <
+                value: 2027-01-01
+        join:
+          - cte: fact
+          - cte: plan
+            type: cross
+        select:
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: rev
+                - 0
+            alias: revenue_mln
+            scale: 1000000
+            round: 1
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: deals
+                - 0
+            alias: deals
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: avg_check
+                - 0
+            alias: avg_check_mln
+            scale: 1000000
+            round: 1
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: avg_days
+                - 0
+            alias: avg_days
+            round: 1
+          - expr:
+              fn: coalesce
+              args:
+                - cte: plan
+                  col: plan_rev
+                - 0
+            alias: plan_mln
+            scale: 1000000
+            round: 1
+          - expr:
+              op: "*"
+              a: 100
+              b:
+                op: /
+                a:
+                  cte: fact
+                  col: rev
+                b:
+                  cte: plan
+                  col: plan_rev
+            alias: completion_pct
+            round: 1
+      by_channel:
+        with:
+          - name: ch
+            from: channels
+            select:
+              - ref: name
+                alias: channel
+            group_by:
+              - name
+          - name: fact
+            from: sales
+            select:
+              - ref: channel
+                alias: channel
+              - ref: revenue
+                alias: revenue
+              - ref: deals
+                alias: deals
+              - ref: avg_days_to_sale
+                alias: avg_days
+              - ref: mortgage_share_pct
+                alias: mortgage_pct
+            where:
+              - ref: sale_date
+                op: ">="
+                value: 2026-01-01
+              - ref: sale_date
+                op: <
+                value: 2027-01-01
+            group_by:
+              - channel
+          - name: pln
+            from: sales_plan
+            select:
+              - ref: channel
+                alias: channel
+              - ref: planned_revenue
+                alias: plan_rev
+            where:
+              - ref: month
+                op: ">="
+                value: 2026-01-01
+              - ref: month
+                op: <
+                value: 2027-01-01
+            group_by:
+              - channel
+        join:
+          - cte: ch
+          - cte: fact
+            type: left
+            on:
+              - - ch.channel
+                - fact.channel
+          - cte: pln
+            type: left
+            on:
+              - - ch.channel
+                - pln.channel
+        select:
+          - cte: ch
+            col: channel
+            alias: channel
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: revenue
+                - 0
+            alias: revenue_mln
+            scale: 1000000
+            round: 1
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: deals
+                - 0
+            alias: deals
+            round: 0
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: avg_days
+                - 0
+            alias: avg_days
+            round: 1
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: mortgage_pct
+                - 0
+            alias: mortgage_pct
+            round: 1
+          - expr:
+              fn: coalesce
+              args:
+                - cte: pln
+                  col: plan_rev
+                - 0
+            alias: plan_mln
+            scale: 1000000
+            round: 1
+          - expr:
+              op: "*"
+              a: 100
+              b:
+                op: /
+                a:
+                  fn: coalesce
+                  args:
+                    - cte: fact
+                      col: revenue
+                    - 0
+                b:
+                  cte: pln
+                  col: plan_rev
+            alias: completion_pct
+            round: 1
+        order_by:
+          - alias: revenue_mln
+            dir: desc
+      monthly:
+        from: sales
+        select:
+          - ref: month
+            alias: month
+          - ref: revenue
+            alias: revenue_mln
+            scale: 1000000
+            round: 1
+          - ref: deals
+            alias: deals
+        where:
+          - ref: sale_date
+            op: ">="
+            value: 2026-01-01
+          - ref: sale_date
+            op: <
+            value: 2027-01-01
+        group_by:
+          - month
+        order_by:
+          - alias: month
+            dir: asc
+      plan_fact:
+        with:
+          - name: objs
+            from: objects
+            select:
+              - ref: name
+                alias: object
+          - name: plan
+            from: sales_plan
+            select:
+              - ref: object
+                alias: object
+              - ref: planned_revenue
+                alias: plan_rev
+            where:
+              - ref: month
+                op: ">="
+                value: 2026-01-01
+              - ref: month
+                op: <
+                value: 2027-01-01
+            group_by:
+              - object
+          - name: fact
+            from: sales
+            select:
+              - ref: object
+                alias: object
+              - ref: revenue
+                alias: fact_rev
+            where:
+              - ref: sale_date
+                op: ">="
+                value: 2026-01-01
+              - ref: sale_date
+                op: <
+                value: 2027-01-01
+            group_by:
+              - object
+        join:
+          - cte: objs
+          - cte: plan
+            type: left
+            on:
+              - - objs.object
+                - plan.object
+          - cte: fact
+            type: left
+            on:
+              - - objs.object
+                - fact.object
+        select:
+          - cte: objs
+            col: object
+            alias: object
+          - expr:
+              fn: coalesce
+              args:
+                - cte: plan
+                  col: plan_rev
+                - 0
+            alias: plan_mln
+            scale: 1000000
+            round: 1
+          - expr:
+              fn: coalesce
+              args:
+                - cte: fact
+                  col: fact_rev
+                - 0
+            alias: fact_mln
+            scale: 1000000
+            round: 1
+          - expr:
+              op: "*"
+              a: 100
+              b:
+                op: /
+                a:
+                  cte: fact
+                  col: fact_rev
+                b:
+                  cte: plan
+                  col: plan_rev
+            alias: completion_pct
+            round: 1
+        order_by:
+          - alias: fact_mln
+            dir: desc
+      inventory:
+        with:
+          - name: objs
+            from: objects
+            select:
+              - ref: name
+                alias: object
+          - name: avail
+            from: units
+            select:
+              - ref: object
+                alias: object
+              - ref: available_units
+                alias: available_units
+            group_by:
+              - object
+          - name: sold
+            from: sales
+            select:
+              - ref: object
+                alias: object
+              - ref: deals
+                alias: sold_90d
+            where:
+              - ref: sale_date
+                op: ">="
+                value:
+                  period: last_90_days
+              - ref: sale_date
+                op: <=
+                value:
+                  period: today
+            group_by:
+              - object
+        join:
+          - cte: objs
+          - cte: avail
+            type: left
+            on:
+              - - objs.object
+                - avail.object
+          - cte: sold
+            type: left
+            on:
+              - - objs.object
+                - sold.object
+        select:
+          - cte: objs
+            col: object
+            alias: object
+          - expr:
+              fn: coalesce
+              args:
+                - cte: avail
+                  col: available_units
+                - 0
+            alias: available_units
+          - expr:
+              fn: coalesce
+              args:
+                - cte: sold
+                  col: sold_90d
+                - 0
+            alias: sold_90d
+          - expr:
+              op: /
+              a:
+                fn: coalesce
+                args:
+                  - cte: sold
+                    col: sold_90d
+                  - 0
+              b: 3
+            alias: pace_per_month
+            round: 1
+          - expr:
+              op: /
+              a:
+                fn: coalesce
+                args:
+                  - cte: avail
+                    col: available_units
+                  - 0
+              b:
+                fn: nullif
+                args:
+                  - op: /
+                    a:
+                      fn: coalesce
+                      args:
+                        - cte: sold
+                          col: sold_90d
+                        - 0
+                    b: 3
+                  - 0
+            alias: months_of_supply
+            round: 1
+        order_by:
+          - alias: months_of_supply
+            dir: desc
+            nulls: last

@@ -159,6 +159,15 @@ async function executes(name, sql, minRows = 1) {
 }
 
 {
+  const sql = compiles('именованный период last_90_days', semantic, {
+    from: 'sales',
+    select: [{ ref: 'deals', alias: 'deals' }],
+    where: [{ ref: 'sale_date', op: '>=', value: { period: 'last_90_days' } }],
+  }, ['CURRENT_DATE - 90']);
+  if (sql) await executes('именованный период last_90_days', sql, 0);
+}
+
+{
   const sql = compiles('distinct по справочнику', semantic, {
     from: 'channels',
     select: [{ ref: 'name', alias: 'channel' }],
