@@ -6,6 +6,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
+    "web": "node web/server.js",
     "test": "node test/ir.js && node test/parse-llm.js && node test/prompt.js && node test/compiler.js && node test/compiler-v2.js && node test/compiler-universal.js && node test/compiler-extended.js && node test/examples.js && node test/validate-joins.js && node test/scenario.js && node test/scenario-eval.js && node test/smoke.js",
     "eval": "node eval/run.js",
     "eval:check-refs": "node eval/run.js --check-refs",
@@ -21,6 +22,7 @@
     "@polyglot-sql/sdk": "^0.14.1",
     "dotenv": "^18.0.9",
     "pg": "^8.23.1",
+    "pptxgenjs": "^4.0.1",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   }
