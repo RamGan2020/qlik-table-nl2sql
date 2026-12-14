@@ -14,9 +14,11 @@ import pg from 'pg';
 import { initTrace } from '../src/trace.js';
 import { listScenarios } from '../src/scenarios.js';
 import { buildNlToSqlRuntime, loadConfig } from '../src/nl2sql.js';
+import { renderSemanticBlock } from '../src/semantic.js';
 import { createAgent } from './agent.js';
 import { buildXlsx } from './xlsx.js';
 import { buildPresentation } from './pptx.js';
+import { createSemanticSessionStore } from './semantic-session.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const serverRoot = join(here, '..');
@@ -42,6 +44,15 @@ pool.on('error', () => {});
 
 const activeRuntime = buildNlToSqlRuntime({ pool });
 await activeRuntime.refreshSchema();
+
+// Семантическое ядро для верхнего агента: снимок фиксируется один раз при первом
+// запросе новой веб-сессии и переиспользуется в её дальнейших сообщениях.
+const semanticSessions = createSemanticSessionStore({
+  getSemantic: () => activeRuntime.getSemantic(),
+  render: renderSemanticBlock,
+  ttlMs: Math.max(60000, Number(process.env.AGENT_SESSION_TTL_MS) || 24 * 60 * 60 * 1000),
+  maxSessions: Math.max(10, Number(process.env.AGENT_SESSION_MAX) || 200),
+});
 
 // Временное хранилище результатов для выгрузки в Excel (ключ — exportId из ответа инструмента).
 // Не хранит данные на диске и очищается по TTL, чтобы не расти бесконечно.
@@ -255,11 +266,14 @@ async function handleChat(req, res) {
   };
 
   try {
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : null;
+    const semanticBlock = semanticSessions.get(sessionId);
     await agent({
       messages: payload.messages,
       emit,
       signal: abortController.signal,
       allowScenario: payload.allowScenario === true,
+      semanticBlock,
     });
   } catch (e) {
     if (e.name !== 'AbortError') {

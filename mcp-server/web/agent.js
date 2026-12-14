@@ -36,6 +36,15 @@ function buildSystemPrompt() {
   return loadSystemPromptTemplate().replace(/\{\{\s*today\s*\}\}/g, today);
 }
 
+function buildSemanticPromptSection(semanticBlock) {
+  const text = typeof semanticBlock === 'string' ? semanticBlock.trim() : '';
+  if (!text) return '';
+  return '\n\n## СЕМАНТИЧЕСКОЕ ЯДРО (загружено один раз при создании сессии)\n' +
+    `${text}\n\n` +
+    'Используй это описание моделей данных, измерений, мер, синонимов и связей, чтобы понимать сущности, термины и связи между таблицами. ' +
+    'Конкретные цифры, факты и результаты по-прежнему бери только из результатов инструментов — не выдумывай значения.';
+}
+
 const TOOLS = [
   {
     type: 'function',
@@ -417,11 +426,11 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
     }
   }
 
-  async function runWithNativeTools({ history, emit, signal, allowScenario, extraSystemNote = '' }) {
+  async function runWithNativeTools({ history, emit, signal, allowScenario, extraSystemNote = '', basePrompt = buildSystemPrompt() }) {
     const availableTools = allowScenario
       ? TOOLS
       : TOOLS.filter((tool) => tool.function?.name !== 'run_scenario');
-    const systemContent = buildSystemPrompt() +
+    const systemContent = basePrompt +
       (allowScenario ? extraSystemNote : SCENARIO_DISABLED_NOTE);
     const llmMessages = [{ role: 'system', content: systemContent }, ...history];
     for (let step = 0; step < maxSteps; step++) {
@@ -478,8 +487,8 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
     throw new Error(`Агент не завершил ответ за ${maxSteps} шагов`);
   }
 
-  async function runWithJsonFallback({ history, emit, signal, allowScenario, extraSystemNote = '' }) {
-    const systemContent = buildSystemPrompt() +
+  async function runWithJsonFallback({ history, emit, signal, allowScenario, extraSystemNote = '', basePrompt = buildSystemPrompt() }) {
+    const systemContent = basePrompt +
       (allowScenario ? extraSystemNote : SCENARIO_DISABLED_NOTE) +
       fallbackInstruction(allowScenario);
     const llmMessages = [
@@ -522,7 +531,7 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
     throw new Error(`Агент не завершил ответ за ${maxSteps} шагов`);
   }
 
-  return async function runAgent({ messages, emit = () => {}, signal, allowScenario = false }) {
+  return async function runAgent({ messages, emit = () => {}, signal, allowScenario = false, semanticBlock = '' }) {
     if (!config.apiKey) {
       throw new Error('Не задан MOONSHOT_API_KEY. Укажите ключ в mcp-server/.env');
     }
@@ -538,13 +547,14 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
     const extraSystemNote = scenarioByButton
       ? '\n\nПользователь нажал кнопку запуска сценария в интерфейсе — обязательно вызови run_scenario (id и параметры возьми из сообщения пользователя; если параметры не указаны, используй значения по умолчанию).'
       : '';
+    const basePrompt = buildSystemPrompt() + buildSemanticPromptSection(semanticBlock);
     try {
       let content;
       try {
-        content = await runWithNativeTools({ history, emit, signal, allowScenario: scenarioAllowed, extraSystemNote });
+        content = await runWithNativeTools({ history, emit, signal, allowScenario: scenarioAllowed, extraSystemNote, basePrompt });
       } catch (e) {
         if (toolsUnsupported(e)) {
-          content = await runWithJsonFallback({ history, emit, signal, allowScenario: scenarioAllowed, extraSystemNote });
+          content = await runWithJsonFallback({ history, emit, signal, allowScenario: scenarioAllowed, extraSystemNote, basePrompt });
         } else {
           throw e;
         }
