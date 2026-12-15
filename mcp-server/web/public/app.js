@@ -61,6 +61,8 @@ const el = {
   llmStatus: document.getElementById('llmStatus'),
   dbDot: document.getElementById('dbDot'),
   dbStatus: document.getElementById('dbStatus'),
+  publicDot: document.getElementById('publicDot'),
+  publicStatus: document.getElementById('publicStatus'),
   chatTitle: document.getElementById('chatTitle'),
   modelBadge: document.getElementById('modelBadge'),
   chatScroll: document.getElementById('chatScroll'),
@@ -896,12 +898,22 @@ async function checkHealth() {
     el.llmStatus.textContent = data.llmConfigured ? 'LLM: готов' : 'LLM: ключ не задан';
     el.dbDot.className = `dot ${data.dbOk ? 'ok' : 'bad'}`;
     el.dbStatus.textContent = data.dbOk ? 'БД: подключена' : 'БД: недоступна';
+    if (data.publicUrl) {
+      el.publicDot.className = 'dot ok';
+      const display = String(data.publicUrl).replace(/^https?:\/\//, '');
+      el.publicStatus.innerHTML = `Внешний доступ: <a href="${escapeHtml(data.publicUrl)}" target="_blank" rel="noopener">${escapeHtml(display)}</a>`;
+    } else {
+      el.publicDot.className = 'dot';
+      el.publicStatus.textContent = 'Внешний доступ: локально';
+    }
     if (data.model) el.modelBadge.textContent = data.model;
   } catch {
     el.llmDot.className = 'dot bad';
     el.llmStatus.textContent = 'LLM: сервер недоступен';
     el.dbDot.className = 'dot bad';
     el.dbStatus.textContent = 'БД: неизвестно';
+    el.publicDot.className = 'dot bad';
+    el.publicStatus.textContent = 'Внешний доступ: неизвестно';
   }
 }
 

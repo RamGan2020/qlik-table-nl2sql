@@ -204,6 +204,8 @@ npm run web                # или: node web/server.js
 
 Требуются те же `.env` (`MOONSHOT_API_KEY`, `DATABASE_URL`) и запущенная БД (`docker compose up -d` в корне). Опциональные переменные: `WEB_HOST` (по умолчанию `127.0.0.1`), `WEB_PORT` (`8787`), `AGENT_MAX_STEPS` (`6`), `AGENT_LLM_TIMEOUT_MS` (`120000`).
 
+**Внешний доступ через ngrok.** При старте сервис автоматически поднимает HTTPS-туннель через `@ngrok/ngrok`, если задан `NGROK_AUTHTOKEN` в `.env`; публичный адрес печатается в консоль и показывается в футере интерфейса (и в `/api/health` → `publicUrl`). Дополнительно: `NGROK_ENABLED=0` — отключить туннель, `NGROK_DOMAIN` — закреплённый домен ngrok, `NGROK_BASIC_AUTH=user:password` — защитить внешний адрес паролем. Без токена сервер работает локально и выводит предупреждение. Учтите, что без авторизации/`NGROK_BASIC_AUTH` внешний адрес доступен любому, кто его знает.
+
 | Путь | Назначение |
 |---|---|
 | `web/server.js` | HTTP-сервер: статика, `/api/health`, `/api/scenarios`, `/api/reports`, `/api/chat`, `/api/pptx`, раздача `/reports/<file>.html` |

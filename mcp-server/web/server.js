@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import dotenv from 'dotenv';
 import pg from 'pg';
+import ngrok from '@ngrok/ngrok';
 
 import { initTrace } from '../src/trace.js';
 import { listScenarios } from '../src/scenarios.js';
@@ -32,6 +33,11 @@ initTrace();
 
 const port = Number(process.env.WEB_PORT) || 8787;
 const host = process.env.WEB_HOST || '127.0.0.1';
+const connectHost = (host === '0.0.0.0' || host === '::' || host === '') ? '127.0.0.1' : host;
+
+let ngrokListener = null;
+let publicUrl = null;
+let ngrokError = null;
 
 const config = loadConfig();
 
@@ -304,6 +310,7 @@ const server = http.createServer(async (req, res) => {
         model: config.model,
         llmConfigured: Boolean(config.apiKey),
         dbOk,
+        publicUrl,
       });
       return;
     }
@@ -443,15 +450,65 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(port, host, () => {
-  console.log(`AI-ассистент руководителя запущен: http://${host}:${port}`);
-  console.log(`Модель: ${config.model} · БД: ${config.databaseUrl.replace(/\/\/.*@/, '//***@')}`);
+function ngrokEnabled() {
+  const raw = String(process.env.NGROK_ENABLED ?? '1').trim().toLowerCase();
+  return !['0', 'false', 'no', 'off'].includes(raw);
+}
+
+async function startNgrokTunnel() {
+  if (!ngrokEnabled()) {
+    console.log('ngrok: туннель отключён (NGROK_ENABLED=0)');
+    return;
+  }
+  const token = String(process.env.NGROK_AUTHTOKEN ?? '').trim();
+  if (!token) {
+    ngrokError = 'NGROK_AUTHTOKEN не задан';
+    console.warn('ngrok: туннель не запущен — укажите NGROK_AUTHTOKEN в mcp-server/.env (токен: https://dashboard.ngrok.com/get-started/your-authtoken)');
+    return;
+  }
+  try {
+    const options = {
+      addr: `${connectHost}:${port}`,
+      proto: 'http',
+      authtoken: token,
+    };
+    const domain = String(process.env.NGROK_DOMAIN ?? '').trim();
+    if (domain) options.domain = domain;
+    const basicAuth = String(process.env.NGROK_BASIC_AUTH ?? '').trim();
+    if (basicAuth) options.basic_auth = basicAuth;
+    ngrokListener = await ngrok.forward(options);
+    publicUrl = ngrokListener.url();
+    ngrokError = null;
+    console.log(`Внешний адрес (ngrok): ${publicUrl}`);
+    if (!basicAuth) {
+      console.warn('ngrok: внешний доступ открыт без пароля; при необходимости задайте NGROK_BASIC_AUTH=user:password');
+    }
+  } catch (e) {
+    ngrokError = e.message;
+    ngrokListener = null;
+    publicUrl = null;
+    console.warn(`ngrok: не удалось поднять туннель: ${e.message}`);
+  }
+}
+
+await new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(port, host, () => {
+    console.log(`AI-ассистент руководителя запущен: http://${host}:${port}`);
+    console.log(`Модель: ${config.model} · БД: ${config.databaseUrl.replace(/\/\/.*@/, '//***@')}`);
+    resolve();
+  });
 });
+await startNgrokTunnel();
 
 let closing = false;
 async function shutdown() {
   if (closing) return;
   closing = true;
+  if (ngrokListener) {
+    await ngrokListener.close().catch(() => {});
+    ngrokListener = null;
+  }
   server.close();
   await pool.end().catch(() => {});
   process.exit(0);
