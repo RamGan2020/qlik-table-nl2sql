@@ -65,6 +65,7 @@ const el = {
   publicStatus: document.getElementById('publicStatus'),
   chatTitle: document.getElementById('chatTitle'),
   modelBadge: document.getElementById('modelBadge'),
+  logoutBtn: document.getElementById('logoutBtn'),
   chatScroll: document.getElementById('chatScroll'),
   chatInner: document.getElementById('chatInner'),
   composerForm: document.getElementById('composerForm'),
@@ -893,6 +894,10 @@ async function clearAllReports() {
 async function checkHealth() {
   try {
     const res = await fetch('/api/health');
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return;
+    }
     const data = await res.json();
     el.llmDot.className = `dot ${data.llmConfigured ? 'ok' : 'bad'}`;
     el.llmStatus.textContent = data.llmConfigured ? 'LLM: готов' : 'LLM: ключ не задан';
@@ -1305,6 +1310,16 @@ function bindEvents() {
 
   el.stopBtn.addEventListener('click', () => {
     state.abortController?.abort();
+  });
+
+  el.logoutBtn?.addEventListener('click', async () => {
+    el.logoutBtn.disabled = true;
+    try {
+      await fetch('/api/logout', { method: 'POST' });
+    } catch {
+      // даже при ошибке сети переходим на страницу входа
+    }
+    window.location.href = '/login';
   });
 
   el.newChatBtn.addEventListener('click', newChat);

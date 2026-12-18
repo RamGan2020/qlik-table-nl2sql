@@ -3,3 +3,4 @@ node_modules/
 nl2sql-cache.json
 logs/
 reports/
+certs/

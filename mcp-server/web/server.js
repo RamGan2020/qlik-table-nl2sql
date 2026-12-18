@@ -3,7 +3,10 @@
 // Запуск: npm run web (из mcp-server/) или node web/server.js
 
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +23,9 @@ import { createAgent } from './agent.js';
 import { buildXlsx } from './xlsx.js';
 import { buildPresentation } from './pptx.js';
 import { createSemanticSessionStore } from './semantic-session.js';
+import { createAuthRateLimiter } from './rate-limit.js';
+import { signJwt, verifyJwt } from './jwt.js';
+import { ensureTlsCertificate, splitList } from './tls-cert.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const serverRoot = join(here, '..');
@@ -31,13 +37,176 @@ dotenv.config({ path: join(serverRoot, '.env'), quiet: true });
 dotenv.config({ quiet: true });
 initTrace();
 
-const port = Number(process.env.WEB_PORT) || 8787;
+const port = Number(process.env.WEB_PORT) || 30001;
 const host = process.env.WEB_HOST || '127.0.0.1';
 const connectHost = (host === '0.0.0.0' || host === '::' || host === '') ? '127.0.0.1' : host;
+const httpsEnabled = !['0', 'false', 'no', 'off'].includes(
+  String(process.env.HTTPS_ENABLED ?? '1').trim().toLowerCase(),
+);
+const protocol = httpsEnabled ? 'https' : 'http';
+const tlsCert = httpsEnabled
+  ? await ensureTlsCertificate({
+      serverRoot,
+      certPath: process.env.HTTPS_CERT_PATH,
+      keyPath: process.env.HTTPS_KEY_PATH,
+      extraIps: splitList(process.env.HTTPS_SAN_IPS),
+      extraDns: splitList(process.env.HTTPS_SAN_DNS),
+    })
+  : null;
 
 let ngrokListener = null;
 let publicUrl = null;
 let ngrokError = null;
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a), 'utf8');
+  const right = Buffer.from(String(b), 'utf8');
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+
+const authUser = String(process.env.WEB_AUTH_USER ?? '').trim();
+const authPassword = String(process.env.WEB_AUTH_PASSWORD ?? '');
+if (!authUser || !authPassword) {
+  console.error('Ошибка запуска: задайте WEB_AUTH_USER и WEB_AUTH_PASSWORD в mcp-server/.env (авторизация обязательна).');
+  process.exit(1);
+}
+
+const jwtSecret = String(process.env.JWT_SECRET ?? '').trim();
+if (jwtSecret.length < 32) {
+  console.error('Ошибка запуска: задайте JWT_SECRET в mcp-server/.env (секрет длиной не менее 32 символов).');
+  process.exit(1);
+}
+
+const authMaxAttempts = Math.max(1, Number(process.env.AUTH_MAX_ATTEMPTS) || 10);
+const authWindowMinutes = Math.max(1, Number(process.env.AUTH_WINDOW_MINUTES) || 15);
+const authLockoutSeconds = Math.max(1, Number(process.env.AUTH_LOCKOUT_SECONDS) || 60);
+const SESSION_COOKIE = 'ai_session';
+const authSessionTtlMinutes = Math.max(5, Number(process.env.AUTH_SESSION_TTL_MINUTES) || 12 * 60);
+const authSessionTtlMs = authSessionTtlMinutes * 60 * 1000;
+
+// Отозванные JWT (jti -> expiresAt): попадают сюда при выходе и живут до истечения exp.
+const revokedJwts = new Map();
+
+function cleanupRevokedJwts() {
+  const now = Date.now();
+  for (const [jti, expiresAt] of revokedJwts) {
+    if (expiresAt <= now) revokedJwts.delete(jti);
+  }
+  while (revokedJwts.size > 5000) {
+    const oldest = revokedJwts.keys().next().value;
+    if (oldest === undefined) break;
+    revokedJwts.delete(oldest);
+  }
+}
+
+const authLimiter = createAuthRateLimiter({
+  maxAttempts: authMaxAttempts,
+  windowMs: authWindowMinutes * 60 * 1000,
+  lockoutMs: authLockoutSeconds * 1000,
+});
+setInterval(() => {
+  authLimiter.sweep();
+  cleanupRevokedJwts();
+}, Math.min(authWindowMinutes * 60 * 1000, 10 * 60 * 1000)).unref();
+
+function parseCookies(req) {
+  const header = req.headers.cookie;
+  if (typeof header !== 'string' || !header) return {};
+  const out = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (!key) continue;
+    const raw = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(raw);
+    } catch {
+      out[key] = raw;
+    }
+  }
+  return out;
+}
+
+function getSessionToken(req) {
+  const cookieToken = parseCookies(req)[SESSION_COOKIE];
+  if (typeof cookieToken === 'string' && cookieToken) return cookieToken;
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match) return match[1].trim();
+  }
+  return '';
+}
+
+function getSession(req) {
+  const token = getSessionToken(req);
+  if (!token) return null;
+  const payload = verifyJwt(token, jwtSecret);
+  if (!payload) return null;
+  if (payload.sub !== authUser) return null;
+  if (revokedJwts.has(payload.jti)) return null;
+  return {
+    token,
+    user: payload.sub,
+    jti: payload.jti,
+    issuedAt: payload.iat * 1000,
+    expiresAt: payload.exp * 1000,
+  };
+}
+
+function issueAuthToken(user) {
+  const ttlSeconds = Math.floor(authSessionTtlMs / 1000);
+  return signJwt({ sub: user, secret: jwtSecret, expiresInSec: ttlSeconds });
+}
+
+function revokeSession(req) {
+  const session = getSession(req);
+  if (!session) return;
+  revokedJwts.set(session.jti, session.expiresAt);
+  cleanupRevokedJwts();
+}
+
+function isHttpsRequest(req) {
+  if (req.socket?.encrypted) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function sessionCookie(token, req, maxAgeSeconds) {
+  const parts = [
+    `${SESSION_COOKIE}=${token}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isHttpsRequest(req)) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function normalizeIp(ip) {
+  const value = String(ip || '').trim();
+  return value.startsWith('::ffff:') ? value.slice(7) : value;
+}
+
+function getClientIp(req) {
+  const raw = normalizeIp(req.socket?.remoteAddress || 'unknown');
+  const isLoopback = raw === '127.0.0.1' || raw === '::1' || raw === 'localhost';
+  const forwarded = req.headers['x-forwarded-for'];
+  if (ngrokListener && isLoopback && typeof forwarded === 'string') {
+    const parts = forwarded.split(',').map((part) => part.trim()).filter(Boolean);
+    if (parts.length) return normalizeIp(parts[parts.length - 1]);
+  }
+  return raw;
+}
+
+function checkCredentials(username, password) {
+  const userOk = safeEqual(username, authUser);
+  const passOk = safeEqual(password, authPassword);
+  return userOk && passOk;
+}
 
 const config = loadConfig();
 
@@ -116,12 +285,13 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
   if (res.writableEnded) return;
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
@@ -291,10 +461,128 @@ async function handleChat(req, res) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleLogin(req, res) {
+  const clientIp = getClientIp(req);
+  const limit = authLimiter.check(clientIp);
+  if (!limit.allowed) {
+    sendJson(res, 429, {
+      error: `Слишком много неудачных попыток входа. Повторите через ${limit.retryAfterSec} с.`,
+      retryAfterSec: limit.retryAfterSec,
+    }, { 'Retry-After': String(limit.retryAfterSec) });
+    return;
+  }
+  let payload;
   try {
-    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const raw = await readBody(req, 16 * 1024);
+    payload = raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    sendJson(res, 400, { error: `Некорректный запрос: ${e.message}` });
+    return;
+  }
+  const username = typeof payload.username === 'string' ? payload.username.trim() : '';
+  const password = typeof payload.password === 'string' ? payload.password : '';
+  if (!checkCredentials(username, password)) {
+    const result = authLimiter.recordFailure(clientIp);
+    if (result.locked) {
+      console.warn(`[auth] IP ${clientIp}: ${authMaxAttempts} неудачных попыток входа — блокировка на ${authLockoutSeconds} с.`);
+      sendJson(res, 429, {
+        error: `Слишком много неудачных попыток входа. Повторите через ${result.retryAfterSec} с.`,
+        retryAfterSec: result.retryAfterSec,
+      }, { 'Retry-After': String(result.retryAfterSec) });
+      return;
+    }
+    sendJson(res, 401, {
+      error: `Неверный логин или пароль. Осталось попыток: ${result.remaining}.`,
+      remaining: result.remaining,
+    });
+    return;
+  }
+  authLimiter.reset(clientIp);
+  const issued = issueAuthToken(authUser);
+  sendJson(res, 200, {
+    ok: true,
+    user: authUser,
+    token: issued.token,
+    tokenType: 'Bearer',
+    expiresAt: new Date(issued.expiresAt).toISOString(),
+    expiresIn: issued.expiresIn,
+  }, {
+    'Set-Cookie': sessionCookie(issued.token, req, issued.expiresIn),
+  });
+}
+
+function handleLogout(req, res) {
+  revokeSession(req);
+  sendJson(res, 200, { ok: true }, {
+    'Set-Cookie': sessionCookie('', req, 0),
+  });
+}
+
+async function serveLoginPage(req, res) {
+  const existing = getSession(req);
+  if (existing) {
+    res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store', 'Content-Length': 0 });
+    res.end();
+    return;
+  }
+  try {
+    const data = await readFile(join(publicDir, 'login.html'));
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Length': data.length,
+    });
+    res.end(data);
+  } catch {
+    sendText(res, 500, 'Страница входа не найдена');
+  }
+}
+
+async function handleRequest(req, res) {
+  try {
+    const url = new URL(req.url, `${protocol}://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
+
+    if (req.method === 'GET' && pathname === '/login') {
+      await serveLoginPage(req, res);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/login/status') {
+      const limit = authLimiter.check(getClientIp(req));
+      sendJson(res, 200, {
+        locked: !limit.allowed,
+        retryAfterSec: limit.allowed ? 0 : limit.retryAfterSec,
+        remaining: limit.allowed ? limit.remaining : 0,
+        maxAttempts: authMaxAttempts,
+        lockoutSeconds: authLockoutSeconds,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/login') {
+      await handleLogin(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/logout') {
+      handleLogout(req, res);
+      return;
+    }
+
+    if (!getSession(req)) {
+      if (pathname.startsWith('/api/')) {
+        sendJson(res, 401, { error: 'Требуется авторизация' });
+      } else {
+        res.writeHead(302, {
+          Location: '/login',
+          'Cache-Control': 'no-store',
+          'Content-Length': 0,
+        });
+        res.end();
+      }
+      return;
+    }
 
     if (req.method === 'GET' && pathname === '/api/health') {
       let dbOk = false;
@@ -448,7 +736,67 @@ const server = http.createServer(async (req, res) => {
       res.end();
     }
   }
-});
+}
+
+let server;
+let appHttpServer = null;
+let redirectHttpServer = null;
+
+if (httpsEnabled) {
+  // На одном порту принимаем и TLS, и обычный HTTP:
+  // TLS-соединения терминируются и идут в приложение, HTTP получает 308 -> https://...
+  appHttpServer = http.createServer(handleRequest);
+  redirectHttpServer = http.createServer((req, res) => {
+    const hostHeader = req.headers.host;
+    let targetHost = hostHeader || `${connectHost}:${port}`;
+    if (!/:\d+$/.test(targetHost) && !targetHost.startsWith('[') && port !== 443) {
+      targetHost = `${targetHost}:${port}`;
+    }
+    const location = `https://${targetHost}${req.url || '/'}`;
+    const body = `Redirecting to ${location}`;
+    res.writeHead(308, {
+      Location: location,
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(body),
+    });
+    res.end(body);
+  });
+
+  const secureContext = tls.createSecureContext({ key: tlsCert.key, cert: tlsCert.cert });
+  server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.setTimeout(30000, () => socket.destroy());
+    socket.once('readable', () => {
+      let firstByte;
+      try {
+        firstByte = socket.read(1);
+      } catch {
+        socket.destroy();
+        return;
+      }
+      if (!firstByte || !firstByte.length) {
+        socket.destroy();
+        return;
+      }
+      socket.setTimeout(0);
+      socket.unshift(firstByte);
+      if (firstByte[0] === 0x16) {
+        const secureSocket = new tls.TLSSocket(socket, {
+          isServer: true,
+          secureContext,
+          requestCert: false,
+        });
+        secureSocket.on('error', () => {});
+        appHttpServer.emit('connection', secureSocket);
+      } else {
+        redirectHttpServer.emit('connection', socket);
+      }
+    });
+  });
+} else {
+  server = http.createServer(handleRequest);
+}
 
 function ngrokEnabled() {
   const raw = String(process.env.NGROK_ENABLED ?? '1').trim().toLowerCase();
@@ -468,10 +816,11 @@ async function startNgrokTunnel() {
   }
   try {
     const options = {
-      addr: `${connectHost}:${port}`,
+      addr: httpsEnabled ? `https://${connectHost}:${port}` : `${connectHost}:${port}`,
       proto: 'http',
       authtoken: token,
     };
+    if (httpsEnabled) options.verify_upstream_tls = false;
     const domain = String(process.env.NGROK_DOMAIN ?? '').trim();
     if (domain) options.domain = domain;
     const basicAuth = String(process.env.NGROK_BASIC_AUTH ?? '').trim();
@@ -481,7 +830,7 @@ async function startNgrokTunnel() {
     ngrokError = null;
     console.log(`Внешний адрес (ngrok): ${publicUrl}`);
     if (!basicAuth) {
-      console.warn('ngrok: внешний доступ открыт без пароля; при необходимости задайте NGROK_BASIC_AUTH=user:password');
+      console.warn('ngrok: внешний доступ открыт без дополнительного пароля ngrok (действует авторизация приложения по логину/паролю)');
     }
   } catch (e) {
     ngrokError = e.message;
@@ -494,8 +843,17 @@ async function startNgrokTunnel() {
 await new Promise((resolve, reject) => {
   server.once('error', reject);
   server.listen(port, host, () => {
-    console.log(`AI-ассистент руководителя запущен: http://${host}:${port}`);
+    console.log(`AI-ассистент руководителя запущен: ${protocol}://${host}:${port}`);
+    if (host === '0.0.0.0') console.log(`Локальный адрес: ${protocol}://127.0.0.1:${port}`);
+    if (tlsCert) {
+      console.log(`HTTPS: ${tlsCert.generated ? 'сгенерирован самоподписанный сертификат' : 'используется сертификат'} ${tlsCert.certFile}`);
+      console.log('HTTP→HTTPS: обычный HTTP на этом же порту перенаправляется (308) на https://');
+    } else {
+      console.log('HTTPS: отключён (HTTPS_ENABLED=0) — трафик передаётся по HTTP без шифрования');
+    }
     console.log(`Модель: ${config.model} · БД: ${config.databaseUrl.replace(/\/\/.*@/, '//***@')}`);
+    console.log(`Авторизация (JWT HS256 + cookie): включена, пользователь: ${authUser}, срок токена ${authSessionTtlMinutes} мин.`);
+    console.log(`Защита входа: ${authMaxAttempts} неудачных попыток -> блокировка на ${authLockoutSeconds} с.`);
     resolve();
   });
 });

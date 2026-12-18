@@ -371,6 +371,23 @@ button { cursor: pointer; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.logout-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: #475467;
+  border-radius: 9px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.logout-btn:hover { color: var(--red); background: #fef3f2; border-color: #fecdca; }
+.logout-btn:disabled { opacity: 0.55; cursor: default; }
 
 .chat-scroll {
   flex: 1;
