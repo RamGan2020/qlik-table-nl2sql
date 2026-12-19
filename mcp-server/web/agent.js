@@ -9,6 +9,38 @@ import { fileURLToPath } from 'node:url';
 
 import { listScenarios, runScenario } from '../src/scenarios.js';
 import { normalizeReadOnly } from '../src/guard.js';
+import { createGuardedPool, tablesForScopes, describeScopes } from './data-access.js';
+import { ALL_PERMISSION_KEYS, ALL_DATA_SCOPE_KEYS } from './access-control.js';
+
+const TOOL_PERMISSION_REQUIREMENTS = {
+  list_scenarios: 'tools.list_scenarios',
+  run_scenario: 'tools.run_scenario',
+  query_database: 'tools.query_database',
+};
+
+function resolveAccess(access) {
+  const permissionList = access?.permissions ? [...access.permissions] : ALL_PERMISSION_KEYS;
+  const scopeList = access?.dataScopes ? [...access.dataScopes] : ALL_DATA_SCOPE_KEYS;
+  const permissions = new Set(permissionList);
+  const dataScopes = new Set(scopeList);
+  return {
+    permissions,
+    dataScopes,
+    allowedTables: tablesForScopes([...dataScopes]),
+  };
+}
+
+function dataAccessNote(dataScopes) {
+  const labels = describeScopes([...dataScopes]);
+  if (!labels.length) {
+    return '\n\n## ОГРАНИЧЕНИЯ ДОСТУПА К ДАННЫМ\n' +
+      'Пользователю не назначены области доступа к данным, поэтому запросы к таблицам запрещены. ' +
+      'Сообщи пользователю, что нужна роль доступа к данным от администратора.';
+  }
+  return '\n\n## ОГРАНИЧЕНИЯ ДОСТУПА К ДАННЫМ\n' +
+    `Пользователю разрешены только следующие области данных: ${labels.join('; ')}. ` +
+    'Не используй меры, измерения и таблицы из других моделей — запрос к ним будет отклонён проверкой доступа.';
+}
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PROMPT_FILE = join(here, '..', 'prompts', 'agent-system-prompt.md');
@@ -221,7 +253,8 @@ function compactScenarioResult(result, reportUrl) {
 }
 
 function createToolExecutor({ runtime, pool, scenariosDir, reportsDir, registerExport }) {
-  return async function executeTool(name, args) {
+  return async function executeTool(name, args, access) {
+    const effectiveAccess = access || resolveAccess();
     if (name === 'list_scenarios') {
       const scenarios = listScenarios(scenariosDir);
       return { ui: { scenarios }, llm: { scenarios } };
@@ -238,7 +271,7 @@ function createToolExecutor({ runtime, pool, scenariosDir, reportsDir, registerE
         reportsDir,
         id,
         params,
-        pool,
+        pool: createGuardedPool(pool, effectiveAccess.allowedTables),
         resolveQuestion: runtime.ask,
         getSemantic: runtime.getSemantic,
       });
@@ -291,7 +324,7 @@ function createToolExecutor({ runtime, pool, scenariosDir, reportsDir, registerE
       if (!question) throw new Error('Не указан вопрос к базе');
       const generated = await runtime.ask(question);
       const sql = normalizeReadOnly(generated.sql);
-      const { rows, fields } = await pool.query(sql);
+      const { rows, fields } = await createGuardedPool(pool, effectiveAccess.allowedTables).query(sql);
       const columns = fields.map((f) => f.name);
       const limit = Math.max(1, Math.min(Number(runtime.config.maxRows) || 1000, 500));
       const truncated = rows.length > limit;
@@ -356,7 +389,7 @@ function extractJsonObject(text) {
   return null;
 }
 
-function fallbackInstruction(allowScenario) {
+function fallbackInstruction(allowScenario, permissions) {
   const lines = [
     '',
     'ВАЖНО: нативный вызов инструментов недоступен. Отвечай СТРОГО одним JSON-объектом без markdown-обёртки:',
@@ -364,12 +397,19 @@ function fallbackInstruction(allowScenario) {
     '- если готов финальный ответ: {"answer": "текст ответа"}',
     '',
     'Доступные инструменты:',
-    '- list_scenarios {} — список сценариев;',
   ];
-  if (allowScenario) {
+  if (permissions.has('tools.list_scenarios')) {
+    lines.push('- list_scenarios {} — список сценариев;');
+  }
+  if (allowScenario && permissions.has('tools.run_scenario')) {
     lines.push('- run_scenario {"id": "sales-review", "params": {"year": 2026}} — выполнить сценарий и получить KPI, рекомендации, отчёт;');
   }
-  lines.push('- query_database {"question": "..."} — задать произвольный аналитический вопрос к базе.');
+  if (permissions.has('tools.query_database')) {
+    lines.push('- query_database {"question": "..."} — задать произвольный аналитический вопрос к базе.');
+  }
+  if (lines[lines.length - 1] === 'Доступные инструменты:') {
+    lines.push('- инструменты недоступны.');
+  }
   return lines.join('\n');
 }
 
@@ -408,7 +448,14 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
   const maxSteps = Math.max(1, Number(process.env.AGENT_MAX_STEPS) || 6);
   const timeoutMs = Math.max(10000, Number(process.env.AGENT_LLM_TIMEOUT_MS) || 120000);
 
-  async function runToolAndEmit({ name, args, callId, emit, allowScenario }) {
+  async function runToolAndEmit({ name, args, callId, emit, allowScenario, access }) {
+    const requiredPermission = TOOL_PERMISSION_REQUIREMENTS[name];
+    if (requiredPermission && !access.permissions.has(requiredPermission)) {
+      return {
+        ok: false,
+        error: `Недостаточно полномочий для инструмента ${name}. Обратитесь к администратору.`,
+      };
+    }
     if (name === 'run_scenario' && !allowScenario) {
       return {
         ok: false,
@@ -417,7 +464,7 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
     }
     emit({ type: 'tool_start', id: callId, name, input: args });
     try {
-      const result = await executeTool(name, args);
+      const result = await executeTool(name, args, access);
       emit({ type: 'tool_result', id: callId, name, ok: true, payload: result.ui });
       return { ok: true, llm: result.llm };
     } catch (e) {
@@ -426,10 +473,14 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
     }
   }
 
-  async function runWithNativeTools({ history, emit, signal, allowScenario, extraSystemNote = '', basePrompt = buildSystemPrompt() }) {
-    const availableTools = allowScenario
-      ? TOOLS
-      : TOOLS.filter((tool) => tool.function?.name !== 'run_scenario');
+  async function runWithNativeTools({ history, emit, signal, allowScenario, extraSystemNote = '', basePrompt = buildSystemPrompt(), access }) {
+    const availableTools = TOOLS.filter((tool) => {
+      const name = tool.function?.name;
+      const required = TOOL_PERMISSION_REQUIREMENTS[name];
+      if (required && !access.permissions.has(required)) return false;
+      if (name === 'run_scenario' && !allowScenario) return false;
+      return true;
+    });
     const systemContent = basePrompt +
       (allowScenario ? extraSystemNote : SCENARIO_DISABLED_NOTE);
     const llmMessages = [{ role: 'system', content: systemContent }, ...history];
@@ -470,7 +521,7 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
             result = { ok: false, error: e.message };
           }
           if (!result) {
-            result = await runToolAndEmit({ name, args, callId: call.id, emit, allowScenario });
+            result = await runToolAndEmit({ name, args, callId: call.id, emit, allowScenario, access });
           }
           const content = result.ok
             ? JSON.stringify(result.llm)
@@ -487,10 +538,10 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
     throw new Error(`Агент не завершил ответ за ${maxSteps} шагов`);
   }
 
-  async function runWithJsonFallback({ history, emit, signal, allowScenario, extraSystemNote = '', basePrompt = buildSystemPrompt() }) {
+  async function runWithJsonFallback({ history, emit, signal, allowScenario, extraSystemNote = '', basePrompt = buildSystemPrompt(), access }) {
     const systemContent = basePrompt +
       (allowScenario ? extraSystemNote : SCENARIO_DISABLED_NOTE) +
-      fallbackInstruction(allowScenario);
+      fallbackInstruction(allowScenario, access.permissions);
     const llmMessages = [
       { role: 'system', content: systemContent },
       ...history,
@@ -515,6 +566,7 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
           callId: `json_${step}`,
           emit,
           allowScenario,
+          access,
         });
         const content = result.ok
           ? JSON.stringify(result.llm)
@@ -531,30 +583,55 @@ export function createAgent({ runtime, pool, scenariosDir, reportsDir, registerE
     throw new Error(`Агент не завершил ответ за ${maxSteps} шагов`);
   }
 
-  return async function runAgent({ messages, emit = () => {}, signal, allowScenario = false, semanticBlock = '' }) {
+  return async function runAgent({ messages, emit = () => {}, signal, allowScenario = false, semanticBlock = '', access }) {
     if (!config.apiKey) {
       throw new Error('Не задан MOONSHOT_API_KEY. Укажите ключ в mcp-server/.env');
     }
+    const effectiveAccess = resolveAccess(access);
     const history = normalizeHistory(messages);
     if (!history.length) throw new Error('Пустая история сообщений');
     if (history[history.length - 1].role !== 'user') {
       throw new Error('Последнее сообщение должно быть от пользователя');
     }
+    const canUseAnalysisTools = ['tools.list_scenarios', 'tools.run_scenario', 'tools.query_database']
+      .some((key) => effectiveAccess.permissions.has(key));
+    if (!canUseAnalysisTools) {
+      const content = 'Недостаточно полномочий для работы с данными: обратитесь к администратору, чтобы вам назначили роль инструмента.';
+      emit({ type: 'assistant_message', content });
+      return { content };
+    }
+    const canRunScenario = effectiveAccess.permissions.has('tools.run_scenario');
     const lastUserMessage = history[history.length - 1].content;
-    const scenarioByRequest = isExplicitScenarioRequest(lastUserMessage);
-    const scenarioByButton = allowScenario === true;
+    const scenarioByRequest = canRunScenario && isExplicitScenarioRequest(lastUserMessage);
+    const scenarioByButton = canRunScenario && allowScenario === true;
     const scenarioAllowed = scenarioByButton || scenarioByRequest;
     const extraSystemNote = scenarioByButton
       ? '\n\nПользователь нажал кнопку запуска сценария в интерфейсе — обязательно вызови run_scenario (id и параметры возьми из сообщения пользователя; если параметры не указаны, используй значения по умолчанию).'
       : '';
-    const basePrompt = buildSystemPrompt() + buildSemanticPromptSection(semanticBlock);
+    const basePrompt = buildSystemPrompt() + buildSemanticPromptSection(semanticBlock) + dataAccessNote(effectiveAccess.dataScopes);
     try {
       let content;
       try {
-        content = await runWithNativeTools({ history, emit, signal, allowScenario: scenarioAllowed, extraSystemNote, basePrompt });
+        content = await runWithNativeTools({
+          history,
+          emit,
+          signal,
+          allowScenario: scenarioAllowed,
+          extraSystemNote,
+          basePrompt,
+          access: effectiveAccess,
+        });
       } catch (e) {
         if (toolsUnsupported(e)) {
-          content = await runWithJsonFallback({ history, emit, signal, allowScenario: scenarioAllowed, extraSystemNote, basePrompt });
+          content = await runWithJsonFallback({
+            history,
+            emit,
+            signal,
+            allowScenario: scenarioAllowed,
+            extraSystemNote,
+            basePrompt,
+            access: effectiveAccess,
+          });
         } else {
           throw e;
         }

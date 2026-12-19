@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Администрирование — AI-ассистент руководителя</title>
+  <link rel="stylesheet" href="/admin.css">
+</head>
+<body>
+  <header class="admin-top">
+    <div class="admin-top-left">
+      <a class="back-link" href="/">← К ассистенту</a>
+      <div class="admin-brand">
+        <div class="brand-logo" aria-hidden="true">AI</div>
+        <div>
+          <div class="admin-title">Администрирование</div>
+          <div class="admin-sub">Пользователи · роли инструмента · доступ к данным</div>
+        </div>
+      </div>
+    </div>
+    <div class="admin-user">
+      <span class="admin-who" id="adminWho">…</span>
+      <button class="btn-ghost" id="adminLogout" type="button">Выйти</button>
+    </div>
+  </header>
+
+  <main class="admin-main">
+    <div id="notice" class="notice hidden" role="status"></div>
+
+    <nav class="tabs" id="tabs" aria-label="Разделы администрирования">
+      <button class="tab active" type="button" data-tab="users">
+        Пользователи <span class="tab-count" id="countUsers">0</span>
+      </button>
+      <button class="tab" type="button" data-tab="toolRoles">
+        Роли инструмента <span class="tab-count" id="countToolRoles">0</span>
+      </button>
+      <button class="tab" type="button" data-tab="dataRoles">
+        Роли доступа к данным <span class="tab-count" id="countDataRoles">0</span>
+      </button>
+    </nav>
+
+    <section id="content" class="panel" aria-live="polite"></section>
+  </main>
+
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <h2 id="modalTitle">Редактирование</h2>
+        <button class="modal-close" id="modalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <form id="modalForm" class="modal-body" novalidate>
+        <div class="form-error hidden" id="modalError" role="alert"></div>
+        <div id="modalFields"></div>
+        <div class="modal-actions">
+          <button class="btn-secondary" id="modalCancel" type="button">Отмена</button>
+          <button class="btn-primary" id="modalSubmit" type="submit">Сохранить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/admin.js" type="module"></script>
+</body>
+</html>

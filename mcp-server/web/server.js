@@ -27,6 +27,7 @@ import { createAuthRateLimiter } from './rate-limit.js';
 import { signJwt, verifyJwt } from './jwt.js';
 import { ensureTlsCertificate, splitList } from './tls-cert.js';
 import { createAppStore } from './app-db.js';
+import { TOOL_PERMISSIONS, DATA_SCOPES, ALL_PERMISSION_KEYS, ALL_DATA_SCOPE_KEYS, PERMISSION_KEY_SET, DATA_SCOPE_KEY_SET, PERMISSION_LABELS, DATA_SCOPE_LABELS } from './access-control.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const serverRoot = join(here, '..');
@@ -87,6 +88,7 @@ try {
     adminUrl: process.env.APP_DATABASE_ADMIN_URL,
     initialUser: authUser,
     initialPassword: authPassword,
+    passwordSecret: process.env.APP_PASSWORD_KEY || jwtSecret,
     logger: console,
   });
 } catch (e) {
@@ -225,7 +227,7 @@ function getSession(req) {
   if (!token) return null;
   const payload = verifyJwt(token, jwtSecret);
   if (!payload) return null;
-  if (payload.sub !== authUser) return null;
+  if (typeof payload.sub !== 'string' || !payload.sub.trim()) return null;
   if (revokedJwts.has(payload.jti)) return null;
   return {
     token,
@@ -233,6 +235,73 @@ function getSession(req) {
     jti: payload.jti,
     issuedAt: payload.iat * 1000,
     expiresAt: payload.exp * 1000,
+  };
+}
+
+function hasPermission(session, key) {
+  return Boolean(session?.permissions?.has(key));
+}
+
+function buildSessionProfile(session) {
+  const toolRoles = session.authz.toolRoles.map((r) => ({ id: r.id, name: r.name }));
+  const dataRoles = session.authz.dataRoles.map((r) => ({ id: r.id, name: r.name }));
+  if (session.isSuperadmin) {
+    toolRoles.unshift({ id: 0, name: 'Суперадминистратор', builtin: true });
+    if (!dataRoles.length) {
+      dataRoles.push({ id: 0, name: 'Все данные (суперадминистратор)', builtin: true });
+    }
+  }
+  return {
+    username: session.user,
+    isSuperadmin: session.isSuperadmin,
+    isActive: true,
+    roles: { tool: toolRoles, data: dataRoles },
+    permissions: [...session.permissions],
+    dataScopes: [...session.dataScopes],
+    // Полная матрица доступности для интерфейса: что разрешено, а что ограничено.
+    access: {
+      permissions: TOOL_PERMISSIONS.map((p) => ({
+        key: p.key,
+        label: p.label,
+        description: p.description,
+        group: p.group,
+        allowed: session.permissions.has(p.key),
+      })),
+      dataScopes: DATA_SCOPES.map((s) => ({
+        key: s.key,
+        label: s.label,
+        description: s.description,
+        group: s.group,
+        allowed: session.dataScopes.has(s.key),
+      })),
+    },
+    createdAt: session.authz.createdAt,
+    lastLoginAt: session.authz.lastLoginAt,
+  };
+}
+
+// Проверяет JWT, наличие и активность пользователя в БД приложения и
+// подгружает актуальные роли/полномочия (изменения в админке действуют сразу).
+async function getActiveSession(req) {
+  const base = getSession(req);
+  if (!base) return null;
+  let authz;
+  try {
+    authz = await appStore.getUserAuthz(base.user);
+  } catch (e) {
+    console.warn(`[auth] не удалось загрузить права пользователя: ${e.message}`);
+    return null;
+  }
+  if (!authz || !authz.isActive) return null;
+  const isSuperadmin = base.user === authUser;
+  const permissions = isSuperadmin ? ALL_PERMISSION_KEYS : authz.permissions;
+  const dataScopes = isSuperadmin ? ALL_DATA_SCOPE_KEYS : authz.dataScopes;
+  return {
+    ...base,
+    isSuperadmin,
+    authz,
+    permissions: new Set(permissions),
+    dataScopes: new Set(dataScopes),
   };
 }
 
@@ -479,7 +548,7 @@ async function serveReport(res, encodedName) {
   }
 }
 
-async function handleChat(req, res) {
+async function handleChat(req, res, session) {
   let payload;
   try {
     const raw = await readBody(req);
@@ -521,13 +590,19 @@ async function handleChat(req, res) {
 
   try {
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : null;
-    const semanticBlock = semanticSessions.get(sessionId);
+    // Семантический снимок сессии привязан к пользователю, а не только к id чата.
+    const semanticKey = sessionId ? `${session.user}:${sessionId}` : null;
+    const semanticBlock = semanticSessions.get(semanticKey);
     await agent({
       messages: payload.messages,
       emit,
       signal: abortController.signal,
-      allowScenario: payload.allowScenario === true,
+      allowScenario: payload.allowScenario === true && hasPermission(session, 'tools.run_scenario'),
       semanticBlock,
+      access: {
+        permissions: session.permissions,
+        dataScopes: session.dataScopes,
+      },
     });
   } catch (e) {
     if (e.name !== 'AbortError') {
@@ -576,10 +651,10 @@ async function handleLogin(req, res) {
     return;
   }
   authLimiter.reset(clientIp);
-  const issued = issueAuthToken(authUser);
+  const issued = issueAuthToken(username);
   sendJson(res, 200, {
     ok: true,
-    user: authUser,
+    user: username,
     token: issued.token,
     tokenType: 'Bearer',
     expiresAt: new Date(issued.expiresAt).toISOString(),
@@ -597,7 +672,7 @@ function handleLogout(req, res) {
 }
 
 async function serveLoginPage(req, res) {
-  const existing = getSession(req);
+  const existing = await getActiveSession(req);
   if (existing) {
     res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store', 'Content-Length': 0 });
     res.end();
@@ -613,6 +688,384 @@ async function serveLoginPage(req, res) {
     res.end(data);
   } catch {
     sendText(res, 500, 'Страница входа не найдена');
+  }
+}
+
+async function readJsonObject(req, limit = 128 * 1024) {
+  const raw = await readBody(req, limit);
+  let parsed = {};
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      const err = new Error(`Некорректный JSON запроса: ${e.message}`);
+      err.httpStatus = 400;
+      throw err;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const err = new Error('Ожидается JSON-объект');
+    err.httpStatus = 400;
+    throw err;
+  }
+  return parsed;
+}
+
+function parsePositiveId(raw) {
+  let value;
+  try {
+    value = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  if (!/^\d+$/.test(value)) return null;
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function adminError(httpStatus, message) {
+  const err = new Error(message);
+  err.httpStatus = httpStatus;
+  return err;
+}
+
+function deniedPermissionsFor(session, keys) {
+  if (!Array.isArray(keys)) return [];
+  return [...new Set(keys.filter((key) => (
+    typeof key === 'string' && PERMISSION_KEY_SET.has(key) && !session.permissions.has(key)
+  )))];
+}
+
+function deniedScopesFor(session, keys) {
+  if (!Array.isArray(keys)) return [];
+  return [...new Set(keys.filter((key) => (
+    typeof key === 'string' && DATA_SCOPE_KEY_SET.has(key) && !session.dataScopes.has(key)
+  )))];
+}
+
+function assertCanGrantPermissions(session, keys) {
+  const denied = deniedPermissionsFor(session, keys);
+  if (denied.length) {
+    const labels = denied.map((key) => PERMISSION_LABELS[key] || key).join(', ');
+    throw adminError(403, `Недоступные для вашей учётной записи полномочия: ${labels}`);
+  }
+}
+
+function assertCanGrantScopes(session, keys) {
+  const denied = deniedScopesFor(session, keys);
+  if (denied.length) {
+    const labels = denied.map((key) => DATA_SCOPE_LABELS[key] || key).join(', ');
+    throw adminError(403, `Недоступные для вашей учётной записи доступы к данным: ${labels}`);
+  }
+}
+
+function roleHasDeniedPermissions(session, role) {
+  return (role?.permissions || []).some((key) => (
+    PERMISSION_KEY_SET.has(key) && !session.permissions.has(key)
+  ));
+}
+
+function roleHasDeniedScopes(session, role) {
+  return (role?.scopes || []).some((key) => (
+    DATA_SCOPE_KEY_SET.has(key) && !session.dataScopes.has(key)
+  ));
+}
+
+// Представление пользователя для админки: текущий пароль (расшифрованный)
+// возвращается только суперадминистратору; остальным администраторам — нет.
+function adminUserResponse(user, session) {
+  if (!user) return user;
+  const { password, ...safe } = user;
+  const out = {
+    ...safe,
+    isSuperadmin: user.username === authUser,
+  };
+  if (session?.isSuperadmin) {
+    out.currentPassword = typeof password === 'string' ? password : null;
+  }
+  return out;
+}
+
+async function handleAdminApi(req, res, pathname, session) {
+  try {
+    if (req.method === 'GET' && pathname === '/api/admin/overview') {
+      const [users, toolRoles, dataRoles] = await Promise.all([
+        appStore.listUsers(),
+        appStore.listToolRoles(),
+        appStore.listDataRoles(),
+      ]);
+      sendJson(res, 200, {
+        superadmin: authUser,
+        me: buildSessionProfile(session),
+        users: users.map((u) => adminUserResponse(u, session)),
+        toolRoles,
+        dataRoles,
+        meta: {
+          permissions: TOOL_PERMISSIONS,
+          dataScopes: DATA_SCOPES,
+        },
+      });
+      return;
+    }
+
+    if (pathname === '/api/admin/users' && req.method === 'POST') {
+      const body = await readJsonObject(req);
+      if (Array.isArray(body.toolRoleIds)) {
+        const allToolRoles = await appStore.listToolRoles();
+        const selectedIds = new Set(body.toolRoleIds.map((id) => Number(id)));
+        const deniedRole = allToolRoles.find((r) => selectedIds.has(r.id) && roleHasDeniedPermissions(session, r));
+        if (deniedRole) {
+          throw adminError(
+            403,
+            `Недостаточно полномочий для назначения роли инструмента «${deniedRole.name}»: она содержит недоступные вам полномочия`,
+          );
+        }
+      }
+      if (Array.isArray(body.dataRoleIds)) {
+        const allDataRoles = await appStore.listDataRoles();
+        const selectedIds = new Set(body.dataRoleIds.map((id) => Number(id)));
+        const deniedRole = allDataRoles.find((r) => selectedIds.has(r.id) && roleHasDeniedScopes(session, r));
+        if (deniedRole) {
+          throw adminError(
+            403,
+            `Недостаточно полномочий для назначения роли доступа к данным «${deniedRole.name}»: она содержит недоступные вам области данных`,
+          );
+        }
+      }
+      const created = await appStore.createUser({
+        username: body.username,
+        password: body.password,
+        isActive: body.isActive,
+        toolRoleIds: body.toolRoleIds,
+        dataRoleIds: body.dataRoleIds,
+      });
+      sendJson(res, 201, { ok: true, user: adminUserResponse(created, session) });
+      return;
+    }
+
+    if (pathname.startsWith('/api/admin/users/')) {
+      let username;
+      try {
+        username = decodeURIComponent(pathname.slice('/api/admin/users/'.length));
+      } catch {
+        sendJson(res, 400, { error: 'Некорректный логин пользователя' });
+        return;
+      }
+      if (!username) {
+        sendJson(res, 400, { error: 'Не указан логин пользователя' });
+        return;
+      }
+      if (username === authUser) {
+        sendJson(res, 403, {
+          error: 'Суперадминистратор задаётся в .env и не изменяется через админ-панель',
+        });
+        return;
+      }
+      if (req.method === 'PATCH' || req.method === 'PUT') {
+        const body = await readJsonObject(req);
+        const changes = {};
+        if (body.password !== undefined) changes.password = body.password;
+        if (body.isActive !== undefined) {
+          if (typeof body.isActive !== 'boolean') {
+            sendJson(res, 400, { error: 'Поле isActive должно быть boolean' });
+            return;
+          }
+          if (username === session.user && body.isActive === false) {
+            sendJson(res, 400, { error: 'Нельзя отключить собственную учётную запись' });
+            return;
+          }
+          changes.isActive = body.isActive;
+        }
+        if (body.toolRoleIds !== undefined || body.dataRoleIds !== undefined) {
+          const existingUser = await appStore.getUser(username);
+          if (body.toolRoleIds !== undefined) {
+            if (!Array.isArray(body.toolRoleIds)) {
+              sendJson(res, 400, { error: 'Роли инструмента: ожидается массив идентификаторов' });
+              return;
+            }
+            const allToolRoles = await appStore.listToolRoles();
+            const selected = new Set(body.toolRoleIds.map((id) => Number(id)));
+            const existingIds = new Set((existingUser?.roles?.tool || []).map((r) => r.id));
+            const lockedIds = new Set(
+              allToolRoles
+                .filter((r) => existingIds.has(r.id) && roleHasDeniedPermissions(session, r))
+                .map((r) => r.id),
+            );
+            for (const selectedId of selected) {
+              if (lockedIds.has(selectedId)) continue;
+              const role = allToolRoles.find((r) => r.id === selectedId);
+              if (role && roleHasDeniedPermissions(session, role)) {
+                throw adminError(
+                  403,
+                  `Недостаточно полномочий для назначения роли инструмента «${role.name}»: она содержит недоступные вам полномочия`,
+                );
+              }
+            }
+            changes.toolRoleIds = [...new Set([...lockedIds, ...selected])];
+          }
+          if (body.dataRoleIds !== undefined) {
+            if (!Array.isArray(body.dataRoleIds)) {
+              sendJson(res, 400, { error: 'Роли доступа к данным: ожидается массив идентификаторов' });
+              return;
+            }
+            const allDataRoles = await appStore.listDataRoles();
+            const selected = new Set(body.dataRoleIds.map((id) => Number(id)));
+            const existingIds = new Set((existingUser?.roles?.data || []).map((r) => r.id));
+            const lockedIds = new Set(
+              allDataRoles
+                .filter((r) => existingIds.has(r.id) && roleHasDeniedScopes(session, r))
+                .map((r) => r.id),
+            );
+            for (const selectedId of selected) {
+              if (lockedIds.has(selectedId)) continue;
+              const role = allDataRoles.find((r) => r.id === selectedId);
+              if (role && roleHasDeniedScopes(session, role)) {
+                throw adminError(
+                  403,
+                  `Недостаточно полномочий для назначения роли доступа к данным «${role.name}»: она содержит недоступные вам области данных`,
+                );
+              }
+            }
+            changes.dataRoleIds = [...new Set([...lockedIds, ...selected])];
+          }
+        }
+        const updated = await appStore.updateUser(username, changes);
+        sendJson(res, 200, { ok: true, user: adminUserResponse(updated, session) });
+        return;
+      }
+      if (req.method === 'DELETE') {
+        if (username === session.user) {
+          sendJson(res, 400, { error: 'Нельзя удалить собственную учётную запись' });
+          return;
+        }
+        await appStore.deleteUser(username);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: 'Метод не поддерживается' });
+      return;
+    }
+
+    if (pathname === '/api/admin/tool-roles' && req.method === 'POST') {
+      const body = await readJsonObject(req);
+      assertCanGrantPermissions(session, body.permissions);
+      const role = await appStore.createToolRole({
+        name: body.name,
+        description: body.description,
+        permissions: body.permissions,
+      });
+      sendJson(res, 201, { ok: true, role });
+      return;
+    }
+
+    if (pathname.startsWith('/api/admin/tool-roles/')) {
+      if (!['PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+        sendJson(res, 405, { error: 'Метод не поддерживается' });
+        return;
+      }
+      const id = parsePositiveId(pathname.slice('/api/admin/tool-roles/'.length));
+      if (!id) {
+        sendJson(res, 400, { error: 'Некорректный идентификатор роли инструмента' });
+        return;
+      }
+      if (req.method === 'DELETE') {
+        await appStore.deleteToolRole(id);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      const body = await readJsonObject(req);
+      let permissions = body.permissions;
+      if (Array.isArray(permissions)) {
+        const roles = await appStore.listToolRoles();
+        const current = roles.find((r) => r.id === id);
+        if (current) {
+          const locked = current.permissions.filter((key) => (
+            PERMISSION_KEY_SET.has(key) && !session.permissions.has(key)
+          ));
+          const denied = deniedPermissionsFor(session, permissions).filter((key) => !locked.includes(key));
+          if (denied.length) {
+            const labels = denied.map((key) => PERMISSION_LABELS[key] || key).join(', ');
+            throw adminError(403, `Недоступные для вашей учётной записи полномочия: ${labels}`);
+          }
+          permissions = [...new Set([...locked, ...permissions])];
+        } else {
+          assertCanGrantPermissions(session, permissions);
+        }
+      }
+      const role = await appStore.updateToolRole(id, {
+        name: body.name,
+        description: body.description,
+        permissions,
+      });
+      sendJson(res, 200, { ok: true, role });
+      return;
+    }
+
+    if (pathname === '/api/admin/data-roles' && req.method === 'POST') {
+      const body = await readJsonObject(req);
+      assertCanGrantScopes(session, body.scopes);
+      const role = await appStore.createDataRole({
+        name: body.name,
+        description: body.description,
+        scopes: body.scopes,
+      });
+      sendJson(res, 201, { ok: true, role });
+      return;
+    }
+
+    if (pathname.startsWith('/api/admin/data-roles/')) {
+      if (!['PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+        sendJson(res, 405, { error: 'Метод не поддерживается' });
+        return;
+      }
+      const id = parsePositiveId(pathname.slice('/api/admin/data-roles/'.length));
+      if (!id) {
+        sendJson(res, 400, { error: 'Некорректный идентификатор роли доступа к данным' });
+        return;
+      }
+      if (req.method === 'DELETE') {
+        await appStore.deleteDataRole(id);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      const body = await readJsonObject(req);
+      let scopes = body.scopes;
+      if (Array.isArray(scopes)) {
+        const roles = await appStore.listDataRoles();
+        const current = roles.find((r) => r.id === id);
+        if (current) {
+          const locked = current.scopes.filter((key) => (
+            DATA_SCOPE_KEY_SET.has(key) && !session.dataScopes.has(key)
+          ));
+          const denied = deniedScopesFor(session, scopes).filter((key) => !locked.includes(key));
+          if (denied.length) {
+            const labels = denied.map((key) => DATA_SCOPE_LABELS[key] || key).join(', ');
+            throw adminError(403, `Недоступные для вашей учётной записи доступы к данным: ${labels}`);
+          }
+          scopes = [...new Set([...locked, ...scopes])];
+        } else {
+          assertCanGrantScopes(session, scopes);
+        }
+      }
+      const role = await appStore.updateDataRole(id, {
+        name: body.name,
+        description: body.description,
+        scopes,
+      });
+      sendJson(res, 200, { ok: true, role });
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not found' });
+  } catch (e) {
+    if (res.headersSent) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const status = Number(e?.httpStatus) || 500;
+    sendJson(res, status, {
+      error: status < 500 ? e.message : `Ошибка администрирования: ${e.message}`,
+    });
   }
 }
 
@@ -648,7 +1101,7 @@ async function handleRequest(req, res) {
       return;
     }
 
-    const session = getSession(req);
+    const session = await getActiveSession(req);
     if (!session) {
       if (pathname.startsWith('/api/')) {
         sendJson(res, 401, { error: 'Требуется авторизация' });
@@ -663,9 +1116,32 @@ async function handleRequest(req, res) {
       return;
     }
 
+    if (req.method === 'GET' && pathname === '/api/me') {
+      sendJson(res, 200, buildSessionProfile(session));
+      return;
+    }
+
+    if (req.method === 'GET' && (pathname === '/admin' || pathname === '/admin.html')) {
+      if (!hasPermission(session, 'admin.manage')) {
+        sendText(res, 403, 'Доступ к администрированию запрещён: недостаточно полномочий.', 'text/html; charset=utf-8');
+        return;
+      }
+      await serveStatic(res, '/admin.html');
+      return;
+    }
+
+    if (pathname.startsWith('/api/admin/')) {
+      if (!hasPermission(session, 'admin.manage')) {
+        sendJson(res, 403, { error: 'Недостаточно полномочий для администрирования' });
+        return;
+      }
+      await handleAdminApi(req, res, pathname, session);
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/history') {
       try {
-        sendJson(res, 200, { sessions: await appStore.listSessions(session.user) });
+        sendJson(res, 200, { user: session.user, sessions: await appStore.listSessions(session.user) });
       } catch (e) {
         sendJson(res, 500, { error: `Не удалось загрузить историю: ${e.message}` });
       }
@@ -767,6 +1243,10 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === 'GET' && pathname === '/api/scenarios') {
+      if (!hasPermission(session, 'tools.list_scenarios')) {
+        sendJson(res, 403, { error: 'Нет полномочий на просмотр сценариев' });
+        return;
+      }
       try {
         sendJson(res, 200, { scenarios: listScenarios(scenariosDir) });
       } catch (e) {
@@ -776,11 +1256,19 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === 'GET' && pathname === '/api/reports') {
+      if (!hasPermission(session, 'reports.view')) {
+        sendJson(res, 403, { error: 'Нет полномочий на просмотр отчётов' });
+        return;
+      }
       sendJson(res, 200, { reports: await listRecentReports() });
       return;
     }
 
     if (req.method === 'DELETE' && pathname === '/api/reports') {
+      if (!hasPermission(session, 'reports.delete')) {
+        sendJson(res, 403, { error: 'Нет полномочий на удаление отчётов' });
+        return;
+      }
       try {
         const files = (await readdir(reportsDir)).filter((f) => /\.html$/i.test(f));
         let deleted = 0;
@@ -800,6 +1288,10 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === 'DELETE' && pathname.startsWith('/api/reports/')) {
+      if (!hasPermission(session, 'reports.delete')) {
+        sendJson(res, 403, { error: 'Нет полномочий на удаление отчётов' });
+        return;
+      }
       const name = parseReportName(pathname.slice('/api/reports/'.length));
       if (!name) {
         sendJson(res, 404, { error: 'Отчёт не найден' });
@@ -816,11 +1308,19 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === 'POST' && pathname === '/api/chat') {
-      await handleChat(req, res);
+      if (!hasPermission(session, 'chat.use')) {
+        sendJson(res, 403, { error: 'Нет полномочий на использование ассистента' });
+        return;
+      }
+      await handleChat(req, res, session);
       return;
     }
 
     if (req.method === 'POST' && pathname === '/api/pptx') {
+      if (!hasPermission(session, 'export.pptx')) {
+        sendJson(res, 403, { error: 'Нет полномочий на выгрузку в PowerPoint' });
+        return;
+      }
       let payload;
       try {
         const raw = await readBody(req, 8 * 1024 * 1024);
@@ -854,6 +1354,10 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === 'GET' && pathname.startsWith('/api/export/')) {
+      if (!hasPermission(session, 'export.xlsx')) {
+        sendJson(res, 403, { error: 'Нет полномочий на выгрузку в Excel' });
+        return;
+      }
       const raw = pathname.slice('/api/export/'.length);
       const id = raw.replace(/\.xlsx$/i, '');
       if (!/^[a-f0-9]{32}$/.test(id)) {
@@ -882,6 +1386,10 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === 'GET' && pathname.startsWith('/reports/')) {
+      if (!hasPermission(session, 'reports.view')) {
+        sendText(res, 403, 'Нет полномочий на просмотр отчётов');
+        return;
+      }
       await serveReport(res, pathname.slice('/reports/'.length));
       return;
     }

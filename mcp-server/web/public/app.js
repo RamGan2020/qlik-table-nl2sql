@@ -54,6 +54,7 @@ const state = {
   sidebarHidden: false,
   streaming: false,
   abortController: null,
+  profile: null,
 };
 
 const el = {
@@ -75,6 +76,20 @@ const el = {
   publicStatus: document.getElementById('publicStatus'),
   chatTitle: document.getElementById('chatTitle'),
   modelBadge: document.getElementById('modelBadge'),
+  profileBtn: document.getElementById('profileBtn'),
+  profileMenu: document.getElementById('profileMenu'),
+  profileAvatar: document.getElementById('profileAvatar'),
+  profileName: document.getElementById('profileName'),
+  profileUsername: document.getElementById('profileUsername'),
+  profileSuperBadge: document.getElementById('profileSuperBadge'),
+  profileToolRoles: document.getElementById('profileToolRoles'),
+  profileDataRoles: document.getElementById('profileDataRoles'),
+  profilePermissionsSummary: document.getElementById('profilePermissionsSummary'),
+  profilePermissionsList: document.getElementById('profilePermissionsList'),
+  profileDataScopesSummary: document.getElementById('profileDataScopesSummary'),
+  profileDataScopesList: document.getElementById('profileDataScopesList'),
+  profileAdminLink: document.getElementById('profileAdminLink'),
+  composerDenied: document.getElementById('composerDenied'),
   logoutBtn: document.getElementById('logoutBtn'),
   chatScroll: document.getElementById('chatScroll'),
   chatInner: document.getElementById('chatInner'),
@@ -248,9 +263,16 @@ function renderMarkdown(text) {
 
 // ---------------- Storage / sessions ----------------
 
-function safeParseSessions() {
+// История в localStorage хранится отдельно для каждого пользователя:
+// ключ вида "<STORAGE_KEY>:<username>". Общий (legacy) ключ STORAGE_KEY
+// мигрирует только суперадминистратору (до появления многопользовательского
+// режима он был единственным пользователем инструмента).
+let storageKeyForUser = null;
+
+function readSessionsFromStorageKey(key) {
+  if (!key) return [];
   try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+    const parsed = JSON.parse(localStorage.getItem(key) || '[]');
     if (!Array.isArray(parsed)) return [];
     return parsed.filter((s) => s && typeof s.id === 'string' && Array.isArray(s.items));
   } catch {
@@ -258,12 +280,37 @@ function safeParseSessions() {
   }
 }
 
-function loadSessions() {
-  state.sessions = safeParseSessions().slice(0, MAX_SESSIONS);
-  if (!state.sessions.length) {
-    state.sessions = [createSessionObject()];
+function safeParseSessions() {
+  return readSessionsFromStorageKey(storageKeyForUser);
+}
+
+function loadSessionsForUser(profile) {
+  const username = typeof profile?.username === 'string' ? profile.username.trim() : '';
+  storageKeyForUser = username ? `${STORAGE_KEY}:${username}` : null;
+  let sessions = storageKeyForUser
+    ? safeParseSessions().slice(0, MAX_SESSIONS)
+    : [];
+  let migratedLegacy = false;
+  const hasOwnMessages = sessions.some((s) => Array.isArray(s.items) && s.items.length > 0);
+  if (!hasOwnMessages && storageKeyForUser && profile?.isSuperadmin) {
+    const legacy = readSessionsFromStorageKey(STORAGE_KEY).slice(0, MAX_SESSIONS);
+    if (legacy.length) {
+      sessions = legacy;
+      migratedLegacy = true;
+    }
   }
+  state.sessions = sessions.length ? sessions : [createSessionObject()];
   state.currentId = state.sessions[0].id;
+  if (storageKeyForUser) {
+    saveSessions();
+    if (migratedLegacy) {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // игнорируем
+      }
+    }
+  }
 }
 
 function createSessionObject() {
@@ -290,11 +337,13 @@ function currentSession() {
 }
 
 function saveSessions() {
+  if (!storageKeyForUser) return;
   state.sessions.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
   while (state.sessions.length > MAX_SESSIONS) state.sessions.pop();
+  const key = storageKeyForUser;
   const attempt = () => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.sessions));
+      localStorage.setItem(key, JSON.stringify(state.sessions));
       return true;
     } catch {
       return false;
@@ -321,7 +370,7 @@ function saveSessions() {
     const cur = currentSession();
     state.sessions = [cur];
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.sessions));
+      localStorage.setItem(key, JSON.stringify(state.sessions));
     } catch {
       // игнорируем — работаем без сохранения
     }
@@ -519,6 +568,12 @@ function loadSessionsFromServer({ preserveCurrent = false } = {}) {
       ensureAuthResponse(res);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (data?.user && state.profile?.username && data.user !== state.profile.username) {
+        // Cookie сессии в браузере принадлежит другому пользователю (например, вход
+        // выполнен в другой вкладке) — перезагружаем интерфейс под актуальную сессию.
+        window.location.reload();
+        return;
+      }
       const serverSessions = (Array.isArray(data.sessions) ? data.sessions : [])
         .map(normalizeServerSession)
         .filter(Boolean)
@@ -739,7 +794,7 @@ function renderScenarioBody(p) {
     parts.push('<div class="recs"><div class="rec info"><div class="rec-title">Критических отклонений не найдено</div></div></div>');
   }
 
-  if (p.reportUrl) {
+  if (p.reportUrl && hasPermission('reports.view')) {
     parts.push(`<div class="tool-actions">
       <a class="btn primary" href="${escapeHtml(p.reportUrl)}" target="_blank" rel="noopener">Открыть полный отчёт ↗</a>
     </div>`);
@@ -765,8 +820,15 @@ function renderScenarioBody(p) {
 
 function exportButtonHtml(exportId, label = 'Скачать Excel') {
   if (!exportId) return '';
+  const icon = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>';
+  if (!hasPermission('export.xlsx')) {
+    return `<span class="btn secondary btn-sm export-btn is-disabled" aria-disabled="true" title="Ограничено: нет полномочия «Выгрузка в Excel»">
+      ${icon}
+      ${escapeHtml(label)} (ограничено)
+    </span>`;
+  }
   return `<a class="btn secondary btn-sm export-btn" href="/api/export/${escapeHtml(exportId)}.xlsx" data-export-id="${escapeHtml(exportId)}" download>
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+    ${icon}
     ${escapeHtml(label)}
   </a>`;
 }
@@ -886,12 +948,20 @@ function paintAssistant(refs, item) {
   }
   if (refs.actionsEl) {
     const showPptx = !item.pending && Boolean(item.content);
-    refs.actionsEl.innerHTML = showPptx
-      ? `<button type="button" class="btn secondary btn-sm pptx-btn" title="Сформировать презентацию PowerPoint по этому ответу">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M7 12l3-3 2 2 4-4"/></svg>
+    const pptxIcon = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M7 12l3-3 2 2 4-4"/></svg>';
+    if (!showPptx) {
+      refs.actionsEl.innerHTML = '';
+    } else if (!hasPermission('export.pptx')) {
+      refs.actionsEl.innerHTML = `<button type="button" class="btn secondary btn-sm pptx-btn is-disabled" disabled aria-disabled="true" title="Ограничено: нет полномочия «Выгрузка в PowerPoint»">
+          ${pptxIcon}
+          PPTX недоступен
+        </button>`;
+    } else {
+      refs.actionsEl.innerHTML = `<button type="button" class="btn secondary btn-sm pptx-btn" title="Сформировать презентацию PowerPoint по этому ответу">
+          ${pptxIcon}
           Скачать PPTX
-        </button>`
-      : '';
+        </button>`;
+    }
   }
 }
 
@@ -911,7 +981,7 @@ function renderWelcome() {
     </div>`;
   el.chatInner.querySelectorAll('.suggestion').forEach((btn) => {
     btn.addEventListener('click', () => sendMessage(btn.dataset.prompt, {
-      allowScenario: btn.dataset.allowScenario === '1',
+      allowScenario: btn.dataset.allowScenario === '1' && hasPermission('tools.run_scenario'),
     }));
   });
 }
@@ -927,6 +997,112 @@ function renderChat() {
     el.chatInner.append(createMessageNode(item));
   }
   scrollBottom();
+}
+
+function hasPermission(key) {
+  const profile = state.profile;
+  if (!profile) return false;
+  if (profile.isSuperadmin) return true;
+  return Array.isArray(profile.permissions) && profile.permissions.includes(key);
+}
+
+function renderProfileRoles(container, roles) {
+  if (!container) return;
+  if (!Array.isArray(roles) || !roles.length) {
+    container.innerHTML = '<span class="profile-role-empty">Роли не назначены</span>';
+    return;
+  }
+  container.innerHTML = roles.map((role) => (
+    `<span class="profile-role-chip${role.builtin ? ' builtin' : ''}">${escapeHtml(role.name)}</span>`
+  )).join('');
+}
+
+function renderAccessList(container, summaryEl, items) {
+  if (!container) return;
+  const list = Array.isArray(items) ? items : [];
+  if (summaryEl) {
+    const allowed = list.filter((item) => item.allowed).length;
+    summaryEl.textContent = list.length ? `${allowed} из ${list.length} доступно` : '';
+  }
+  if (!list.length) {
+    container.innerHTML = '<span class="profile-role-empty">Нет данных о доступах</span>';
+    return;
+  }
+  container.innerHTML = list.map((item) => `
+    <div class="profile-access-row ${item.allowed ? 'allowed' : 'denied'}" title="${escapeHtml(item.description || '')}">
+      <span class="profile-access-name">${escapeHtml(item.label || item.key)}</span>
+      <span class="profile-access-status ${item.allowed ? 'allowed' : 'denied'}">${item.allowed ? 'Доступно' : 'Ограничено'}</span>
+    </div>`).join('');
+}
+
+function applyPermissionsUi() {
+  const profile = state.profile;
+  const username = profile?.username || '';
+  if (el.profileName) el.profileName.textContent = username || 'Профиль';
+  if (el.profileAvatar) {
+    const parts = String(username).split(/[._\-\s]+/).filter(Boolean);
+    const initials = (parts.length > 1 ? parts[0][0] + parts[1][0] : String(username).slice(0, 2)).toUpperCase();
+    el.profileAvatar.textContent = initials || '?';
+  }
+  if (el.profileUsername) el.profileUsername.textContent = username || 'Профиль';
+  if (el.profileSuperBadge) el.profileSuperBadge.classList.toggle('hidden', !profile?.isSuperadmin);
+  renderProfileRoles(el.profileToolRoles, profile?.roles?.tool);
+  renderProfileRoles(el.profileDataRoles, profile?.roles?.data);
+  renderAccessList(el.profilePermissionsList, el.profilePermissionsSummary, profile?.access?.permissions);
+  renderAccessList(el.profileDataScopesList, el.profileDataScopesSummary, profile?.access?.dataScopes);
+  if (el.profileAdminLink) el.profileAdminLink.classList.toggle('hidden', !hasPermission('admin.manage'));
+
+  const scenariosSection = document.querySelector('.side-section[data-section="scenarios"]');
+  if (scenariosSection) scenariosSection.classList.remove('hidden');
+  if (el.scenariosList && !hasPermission('tools.list_scenarios')) {
+    el.scenariosList.innerHTML = '<div class="side-locked">Ограничено: нет полномочия «Просмотр списка сценариев»</div>';
+  }
+  const reportsSection = document.querySelector('.side-section[data-section="reports"]');
+  if (reportsSection) reportsSection.classList.remove('hidden');
+  if (el.reportsList && !hasPermission('reports.view')) {
+    el.reportsList.innerHTML = '<div class="side-locked">Ограничено: нет полномочия «Просмотр отчётов»</div>';
+  }
+  const reportsClear = document.querySelector('.side-clear[data-clear="reports"]');
+  if (reportsClear) {
+    reportsClear.classList.remove('hidden');
+    reportsClear.disabled = !hasPermission('reports.delete') || state.reportsCount === 0;
+    reportsClear.title = hasPermission('reports.delete')
+      ? 'Очистить все отчёты'
+      : 'Ограничено: нет полномочия «Удаление отчётов»';
+  }
+
+  const canChat = hasPermission('chat.use');
+  if (el.composerForm) el.composerForm.classList.toggle('hidden', !canChat);
+  if (el.composerDenied) {
+    el.composerDenied.classList.toggle('hidden', canChat);
+    el.composerDenied.textContent = 'Ограничено: нет полномочия «Диалог с AI-ассистентом». Обратитесь к администратору.';
+  }
+  const hint = document.querySelector('.composer-hint');
+  if (hint) hint.classList.toggle('hidden', !canChat);
+}
+
+async function loadProfile() {
+  try {
+    const res = await fetch('/api/me');
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return null;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    state.profile = await res.json();
+  } catch (e) {
+    console.warn(`[profile] не удалось загрузить профиль: ${e.message}`);
+    state.profile = null;
+  }
+  applyPermissionsUi();
+  return state.profile;
+}
+
+function toggleProfileMenu(force) {
+  if (!el.profileMenu || !el.profileBtn) return;
+  const open = typeof force === 'boolean' ? force : el.profileMenu.classList.contains('hidden');
+  el.profileMenu.classList.toggle('hidden', !open);
+  el.profileBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
 
 // ---------------- Sidebar: scenarios, quick prompts, reports, health ----------------
@@ -982,6 +1158,7 @@ function renderScenarios() {
     el.scenariosList.innerHTML = '<div class="side-empty">Сценарии не найдены</div>';
     return;
   }
+  const canRunScenarios = hasPermission('tools.run_scenario');
   el.scenariosList.innerHTML = state.scenarios.map((s) => {
     const defaults = scenarioParamsDefaults(s);
     const inputs = Object.entries(s.params || {}).map(([name, spec]) => {
@@ -1002,7 +1179,7 @@ function renderScenarios() {
       <div class="scenario-desc">${escapeHtml(s.description || '')}</div>
       ${inputs ? `<div class="scenario-params">${inputs}</div>` : ''}
       <div class="scenario-actions">
-        <button class="btn-soft run-scenario-btn" type="button">Запустить</button>
+        <button class="btn-soft run-scenario-btn" type="button"${canRunScenarios ? '' : ' disabled title="Ограничено: нет полномочия «Запуск сценариев и отчётов»"'}>Запустить${canRunScenarios ? '' : ' (ограничено)'}</button>
         <span class="locked-badge ${isLocked(s, defaults) ? '' : 'hidden'}" data-role="locked-badge">без LLM</span>
       </div>
     </div>`;
@@ -1016,6 +1193,10 @@ function renderScenarios() {
     });
     card.querySelector('.run-scenario-btn').addEventListener('click', () => {
       if (state.streaming) return;
+      if (!hasPermission('tools.run_scenario')) {
+        showToast('Нет полномочий на запуск сценариев', 'error');
+        return;
+      }
       const params = readScenarioParamsFromCard(card, scenario);
       const msg = `Сформируй отчёт «${scenario.title}» (id: ${scenario.id}) с параметрами ${JSON.stringify(params)} и дай краткий управленческий вывод по ключевым показателям и рекомендациям.`;
       sendMessage(msg, { allowScenario: true });
@@ -1031,7 +1212,9 @@ function renderQuickPrompts() {
   el.quickPrompts.querySelectorAll('.quick-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (state.streaming) return;
-      sendMessage(btn.dataset.prompt, { allowScenario: btn.dataset.allowScenario === '1' });
+      sendMessage(btn.dataset.prompt, {
+        allowScenario: btn.dataset.allowScenario === '1' && hasPermission('tools.run_scenario'),
+      });
       closeMobileSidebar();
     });
   });
@@ -1076,8 +1259,13 @@ async function refreshReports() {
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     const reports = data.reports || [];
     state.reportsCount = reports.length;
+    const canDelete = hasPermission('reports.delete');
     const clearBtn = document.querySelector('[data-clear="reports"]');
-    if (clearBtn) clearBtn.disabled = reports.length === 0;
+    if (clearBtn) {
+      clearBtn.classList.remove('hidden');
+      clearBtn.disabled = !canDelete || reports.length === 0;
+      clearBtn.title = canDelete ? 'Очистить все отчёты' : 'Ограничено: нет полномочия «Удаление отчётов»';
+    }
     if (!reports.length) {
       el.reportsList.innerHTML = '<div class="side-empty">Отчётов пока нет</div>';
       return;
@@ -1085,7 +1273,9 @@ async function refreshReports() {
     el.reportsList.innerHTML = reports.map((r) => `
       <div class="list-row">
         <a class="report-link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(prettyReportName(r.name))}</a>
-        <button class="row-del" type="button" data-del-report="${escapeHtml(r.name)}" title="Удалить отчёт">×</button>
+        ${canDelete
+          ? `<button class="row-del" type="button" data-del-report="${escapeHtml(r.name)}" title="Удалить отчёт">×</button>`
+          : `<button class="row-del" type="button" disabled title="Ограничено: нет полномочия «Удаление отчётов»">×</button>`}
       </div>
     `).join('');
     el.reportsList.querySelectorAll('[data-del-report]').forEach((btn) => {
@@ -1201,7 +1391,11 @@ function emptyAssistantItem() {
 async function sendMessage(rawText, options = {}) {
   const text = String(rawText ?? '').trim();
   if (!text || state.streaming) return;
-  const allowScenario = options?.allowScenario === true;
+  if (!hasPermission('chat.use')) {
+    showToast('Нет полномочий на диалог с ассистентом', 'error');
+    return;
+  }
+  const allowScenario = options?.allowScenario === true && hasPermission('tools.run_scenario');
 
   const session = currentSession();
   const hadWelcome = Boolean(el.chatInner.querySelector('.welcome'));
@@ -1764,6 +1958,17 @@ function bindEvents() {
     sendMessage(el.messageInput.value);
   });
 
+  el.profileBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleProfileMenu();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.profile-wrap')) toggleProfileMenu(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') toggleProfileMenu(false);
+  });
+
   el.messageInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
@@ -1778,6 +1983,7 @@ function bindEvents() {
 
   el.logoutBtn?.addEventListener('click', async () => {
     el.logoutBtn.disabled = true;
+    toggleProfileMenu(false);
     historyEventsSource?.close();
     historyEventsSource = null;
     try {
@@ -1821,27 +2027,29 @@ function bindEvents() {
   });
 }
 
-function init() {
-  loadSessions();
+async function init() {
   loadSidebarState();
   applySidebarState();
   loadSidebarLayout();
   applySidebarWidth();
   applySidebarHidden();
+  bindEvents();
+  setupSidebarResizer();
+  setupTruncationTooltips();
+
+  await loadProfile();
+  loadSessionsForUser(state.profile);
   renderQuickPrompts();
   renderHistory();
   updateChatTitle();
   renderChat();
-  bindEvents();
-  setupSidebarResizer();
-  setupTruncationTooltips();
   el.messageInput.focus();
 
-  loadScenarios();
-  refreshReports();
   checkHealth();
   loadSessionsFromServer();
   startHistoryEvents();
+  if (hasPermission('tools.list_scenarios')) loadScenarios();
+  if (hasPermission('reports.view')) refreshReports();
 }
 
 init();

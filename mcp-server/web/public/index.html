@@ -92,6 +92,45 @@
         <button class="menu-btn" id="menuBtn" type="button" aria-label="Открыть меню">☰</button>
         <div class="topbar-title" id="chatTitle">Новый чат</div>
         <div class="topbar-model" id="modelBadge">AI-аналитик</div>
+        <div class="profile-wrap">
+          <button class="profile-btn" id="profileBtn" type="button" aria-haspopup="true" aria-expanded="false" title="Профиль пользователя">
+            <span class="profile-avatar" id="profileAvatar">?</span>
+            <span class="profile-name" id="profileName">Профиль</span>
+          </button>
+          <div class="profile-menu hidden" id="profileMenu" role="dialog" aria-label="Профиль пользователя">
+            <div class="profile-head">
+              <div class="profile-username" id="profileUsername">…</div>
+              <div class="profile-badge hidden" id="profileSuperBadge">Суперадминистратор</div>
+            </div>
+            <div class="profile-section">
+              <div class="profile-section-title">Роли инструмента</div>
+              <div class="profile-role-list" id="profileToolRoles"></div>
+            </div>
+            <div class="profile-section">
+              <div class="profile-section-title">Роли доступа к данным</div>
+              <div class="profile-role-list" id="profileDataRoles"></div>
+            </div>
+            <details class="profile-section profile-collapse">
+              <summary class="profile-section-title profile-collapse-summary">
+                <span>Полномочия</span>
+                <span class="profile-section-summary" id="profilePermissionsSummary"></span>
+                <svg class="profile-collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </summary>
+              <div class="profile-access-list" id="profilePermissionsList"></div>
+            </details>
+            <details class="profile-section profile-collapse">
+              <summary class="profile-section-title profile-collapse-summary">
+                <span>Доступ к данным</span>
+                <span class="profile-section-summary" id="profileDataScopesSummary"></span>
+                <svg class="profile-collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </summary>
+              <div class="profile-access-list" id="profileDataScopesList"></div>
+            </details>
+            <div class="profile-actions">
+              <a class="profile-admin-link hidden" id="profileAdminLink" href="/admin">Администрирование</a>
+            </div>
+          </div>
+        </div>
         <button class="logout-btn" id="logoutBtn" type="button" title="Выйти из приложения">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>
           Выйти
@@ -103,6 +142,9 @@
       </div>
 
       <div class="composer-wrap">
+        <div class="composer-denied hidden" id="composerDenied">
+          Нет полномочий на диалог с ассистентом. Обратитесь к администратору для назначения роли инструмента.
+        </div>
         <form class="composer" id="composerForm">
           <textarea id="messageInput" rows="1" placeholder="Спросите про продажи, план/факт, каналы или попросите обзор…" autocomplete="off"></textarea>
           <button type="submit" class="send-btn" id="sendBtn" aria-label="Отправить">
