@@ -10,6 +10,7 @@ const SIDEBAR_DEFAULT_WIDTH = 310;
 const SIDEBAR_MIN_WIDTH = 240;
 const SIDEBAR_MAX_WIDTH = 520;
 const MAX_SESSIONS = 20;
+const CLIENT_ID = `web_${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`}`;
 
 const QUICK_PROMPTS = [
   {
@@ -372,7 +373,7 @@ function persistSessionToServer(session) {
   return enqueueHistorySync(`save ${snapshot.id}`, async () => {
     const res = await fetch(`/api/history/${encodeURIComponent(snapshot.id)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Client-Id': CLIENT_ID },
       body: JSON.stringify(snapshot),
     });
     ensureAuthResponse(res);
@@ -391,7 +392,10 @@ function persistSessionToServer(session) {
 
 function deleteSessionOnServer(id) {
   return enqueueHistorySync(`delete ${id}`, async () => {
-    const res = await fetch(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await fetch(`/api/history/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { 'X-Client-Id': CLIENT_ID },
+    });
     ensureAuthResponse(res);
     if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
   });
@@ -399,44 +403,159 @@ function deleteSessionOnServer(id) {
 
 function clearSessionsOnServer() {
   return enqueueHistorySync('clear all', async () => {
-    const res = await fetch('/api/history', { method: 'DELETE' });
+    const res = await fetch('/api/history', {
+      method: 'DELETE',
+      headers: { 'X-Client-Id': CLIENT_ID },
+    });
     ensureAuthResponse(res);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
   });
 }
 
-async function loadSessionsFromServer() {
-  try {
-    const res = await fetch('/api/history');
-    ensureAuthResponse(res);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const serverSessions = (Array.isArray(data.sessions) ? data.sessions : [])
-      .map(normalizeServerSession)
-      .filter(Boolean)
-      .slice(0, MAX_SESSIONS);
-    const localWithMessages = (state.sessions || []).filter((s) => Array.isArray(s.items) && s.items.length > 0);
-    let sessions = serverSessions;
-    if (!sessions.length && localWithMessages.length) {
-      sessions = localWithMessages.slice(0, MAX_SESSIONS).map((s) => normalizeServerSession({
-        ...s,
-        createdAt: s.createdAt || nowIso(),
-        updatedAt: s.updatedAt || nowIso(),
-        items: s.items,
-      })).filter(Boolean);
-      // Первичная миграция локальной истории в серверную БД.
-      for (const session of sessions) persistSessionToServer(session);
-    }
-    state.sessions = sessions.length ? sessions : [createSessionObject()];
-    saveSessions();
-    state.currentId = state.sessions[0].id;
-    renderHistory();
+let initialHistoryLoaded = false;
+let historyLoadPromise = null;
+let historyEventsSource = null;
+
+function applyRemoteSession(raw) {
+  const session = normalizeServerSession(raw);
+  if (!session) return;
+  if (state.streaming && session.id === state.currentId) return;
+  const current = currentSession();
+  const currentWasEmpty = Boolean(current) && current.items.length === 0;
+  const idx = state.sessions.findIndex((s) => s.id === session.id);
+  const wasNew = idx === -1;
+  if (wasNew) state.sessions.unshift(session);
+  else state.sessions[idx] = session;
+  state.sessions.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+  while (state.sessions.length > MAX_SESSIONS) {
+    let dropIdx = state.sessions.length - 1;
+    while (dropIdx >= 0 && state.sessions[dropIdx].id === state.currentId) dropIdx -= 1;
+    if (dropIdx < 0) break;
+    state.sessions.splice(dropIdx, 1);
+  }
+  if (wasNew && currentWasEmpty && !state.streaming && !(el.messageInput?.value || '').trim()) {
+    state.currentId = session.id;
+  }
+  saveSessions();
+  renderHistory();
+  if (session.id === state.currentId) {
     updateChatTitle();
     renderChat();
-  } catch (e) {
-    if (e.message === 'session_expired') return;
-    console.warn(`[history] не удалось загрузить историю с сервера, используется локальная: ${e.message}`);
   }
+}
+
+function applyRemoteSessionDeleted(id) {
+  if (typeof id !== 'string') return;
+  if (state.streaming && id === state.currentId) return;
+  const idx = state.sessions.findIndex((s) => s.id === id);
+  if (idx === -1) return;
+  state.sessions.splice(idx, 1);
+  if (!state.sessions.length) state.sessions.push(createSessionObject());
+  if (state.currentId === id) {
+    state.currentId = state.sessions[0].id;
+    renderChat();
+    updateChatTitle();
+  }
+  saveSessions();
+  renderHistory();
+}
+
+function applyRemoteHistoryCleared() {
+  if (state.streaming) return;
+  state.sessions = [createSessionObject()];
+  state.currentId = state.sessions[0].id;
+  saveSessions();
+  renderChat();
+  renderHistory();
+  updateChatTitle();
+}
+
+function startHistoryEvents() {
+  if (typeof EventSource === 'undefined' || historyEventsSource) return;
+  const source = new EventSource('/api/history/events');
+  historyEventsSource = source;
+  source.onopen = () => {
+    // Синхронизируем полную историю при подключении/переподключении (могли пропустить события).
+    loadSessionsFromServer({ preserveCurrent: initialHistoryLoaded });
+  };
+  source.addEventListener('session-updated', (event) => {
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (data?.origin && data.origin === CLIENT_ID) return;
+    if (data?.session) applyRemoteSession(data.session);
+  });
+  source.addEventListener('session-deleted', (event) => {
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (data?.origin && data.origin === CLIENT_ID) return;
+    applyRemoteSessionDeleted(data?.id);
+  });
+  source.addEventListener('history-cleared', (event) => {
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (data?.origin && data.origin === CLIENT_ID) return;
+    applyRemoteHistoryCleared();
+  });
+}
+
+function loadSessionsFromServer({ preserveCurrent = false } = {}) {
+  if (preserveCurrent && state.streaming) return Promise.resolve();
+  if (historyLoadPromise) return historyLoadPromise;
+  historyLoadPromise = (async () => {
+    try {
+      const res = await fetch('/api/history');
+      ensureAuthResponse(res);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const serverSessions = (Array.isArray(data.sessions) ? data.sessions : [])
+        .map(normalizeServerSession)
+        .filter(Boolean)
+        .slice(0, MAX_SESSIONS);
+      const allowMigration = !initialHistoryLoaded;
+      const localWithMessages = (state.sessions || []).filter((s) => Array.isArray(s.items) && s.items.length > 0);
+      let sessions = serverSessions;
+      if (!sessions.length && allowMigration && localWithMessages.length) {
+        sessions = localWithMessages.slice(0, MAX_SESSIONS).map((s) => normalizeServerSession({
+          ...s,
+          createdAt: s.createdAt || nowIso(),
+          updatedAt: s.updatedAt || nowIso(),
+          items: s.items,
+        })).filter(Boolean);
+        // Первичная миграция локальной истории в серверную БД.
+        for (const session of sessions) persistSessionToServer(session);
+      }
+      const previousCurrentId = state.currentId;
+      state.sessions = sessions.length ? sessions : [createSessionObject()];
+      initialHistoryLoaded = true;
+      if (preserveCurrent && previousCurrentId && state.sessions.some((s) => s.id === previousCurrentId)) {
+        state.currentId = previousCurrentId;
+      } else {
+        state.currentId = state.sessions[0].id;
+      }
+      saveSessions();
+      renderHistory();
+      updateChatTitle();
+      renderChat();
+    } catch (e) {
+      if (e.message === 'session_expired') return;
+      console.warn(`[history] не удалось загрузить историю с сервера, используется локальная: ${e.message}`);
+    }
+  })().finally(() => {
+    historyLoadPromise = null;
+  });
+  return historyLoadPromise;
 }
 
 function updateTitleFromFirstMessage(session, text) {
@@ -1659,6 +1778,8 @@ function bindEvents() {
 
   el.logoutBtn?.addEventListener('click', async () => {
     el.logoutBtn.disabled = true;
+    historyEventsSource?.close();
+    historyEventsSource = null;
     try {
       await fetch('/api/logout', { method: 'POST' });
     } catch {
@@ -1720,6 +1841,7 @@ function init() {
   refreshReports();
   checkHealth();
   loadSessionsFromServer();
+  startHistoryEvents();
 }
 
 init();

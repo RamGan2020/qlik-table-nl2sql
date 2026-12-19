@@ -102,6 +102,70 @@ const authSessionTtlMinutes = Math.max(5, Number(process.env.AUTH_SESSION_TTL_MI
 const authSessionTtlMs = authSessionTtlMinutes * 60 * 1000;
 
 // Отозванные JWT (jti -> expiresAt): попадают сюда при выходе и живут до истечения exp.
+// Активные SSE-подключения синхронизации истории: username -> Set<ServerResponse>.
+const historyEventClients = new Map();
+
+function getClientId(req) {
+  const value = req.headers['x-client-id'];
+  return typeof value === 'string' ? value.trim().slice(0, 100) : null;
+}
+
+function sendHistoryEvent(username, event, data) {
+  const clients = historyEventClients.get(username);
+  if (!clients || !clients.size) return;
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of [...clients]) {
+    try {
+      if (client.writableEnded || client.destroyed) {
+        clients.delete(client);
+        continue;
+      }
+      client.write(payload);
+    } catch {
+      clients.delete(client);
+    }
+  }
+  if (!clients.size) historyEventClients.delete(username);
+}
+
+function handleHistoryEvents(req, res, session) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write(': connected\n\n');
+  let clients = historyEventClients.get(session.user);
+  if (!clients) {
+    clients = new Set();
+    historyEventClients.set(session.user, clients);
+  }
+  clients.add(res);
+  const pingTimer = setInterval(() => {
+    try {
+      if (!res.writableEnded) res.write(': ping\n\n');
+    } catch {
+      // соединение закроется обработчиком close
+    }
+  }, 25000);
+  pingTimer.unref?.();
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(pingTimer);
+    const set = historyEventClients.get(session.user);
+    if (set) {
+      set.delete(res);
+      if (!set.size) historyEventClients.delete(session.user);
+    }
+  };
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+}
+
 const revokedJwts = new Map();
 
 function cleanupRevokedJwts() {
@@ -611,10 +675,16 @@ async function handleRequest(req, res) {
     if (req.method === 'DELETE' && pathname === '/api/history') {
       try {
         const deleted = await appStore.clearSessions(session.user);
+        sendHistoryEvent(session.user, 'history-cleared', { origin: getClientId(req) });
         sendJson(res, 200, { ok: true, deleted });
       } catch (e) {
         sendJson(res, 500, { error: `Не удалось очистить историю: ${e.message}` });
       }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/history/events') {
+      handleHistoryEvents(req, res, session);
       return;
     }
 
@@ -651,6 +721,10 @@ async function handleRequest(req, res) {
             updatedAt: payload.updatedAt,
             items: payload.items,
           });
+          sendHistoryEvent(session.user, 'session-updated', {
+            session: saved,
+            origin: getClientId(req),
+          });
           sendJson(res, 200, { ok: true, session: saved });
         } catch (e) {
           sendJson(res, /Слишком большой/.test(e.message) ? 413 : 500, {
@@ -662,6 +736,7 @@ async function handleRequest(req, res) {
       if (req.method === 'DELETE') {
         try {
           await appStore.deleteSession(session.user, id);
+          sendHistoryEvent(session.user, 'session-deleted', { id, origin: getClientId(req) });
           sendJson(res, 200, { ok: true });
         } catch (e) {
           sendJson(res, 500, { error: `Не удалось удалить чат: ${e.message}` });
@@ -956,6 +1031,12 @@ async function shutdown() {
     await ngrokListener.close().catch(() => {});
     ngrokListener = null;
   }
+  for (const clients of historyEventClients.values()) {
+    for (const client of clients) {
+      try { client.end(); } catch { /* ignore */ }
+    }
+  }
+  historyEventClients.clear();
   server.close();
   await appStore.close().catch(() => {});
   await pool.end().catch(() => {});
