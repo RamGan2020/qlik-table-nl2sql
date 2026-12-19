@@ -26,6 +26,7 @@ import { createSemanticSessionStore } from './semantic-session.js';
 import { createAuthRateLimiter } from './rate-limit.js';
 import { signJwt, verifyJwt } from './jwt.js';
 import { ensureTlsCertificate, splitList } from './tls-cert.js';
+import { createAppStore } from './app-db.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const serverRoot = join(here, '..');
@@ -75,6 +76,21 @@ if (!authUser || !authPassword) {
 const jwtSecret = String(process.env.JWT_SECRET ?? '').trim();
 if (jwtSecret.length < 32) {
   console.error('Ошибка запуска: задайте JWT_SECRET в mcp-server/.env (секрет длиной не менее 32 символов).');
+  process.exit(1);
+}
+
+// Отдельная БД приложения (пользователи инструмента и история чатов), не БД аналитики.
+let appStore;
+try {
+  appStore = await createAppStore({
+    databaseUrl: process.env.APP_DATABASE_URL,
+    adminUrl: process.env.APP_DATABASE_ADMIN_URL,
+    initialUser: authUser,
+    initialPassword: authPassword,
+    logger: console,
+  });
+} catch (e) {
+  console.error(`Ошибка запуска БД приложения: ${e.message}`);
   process.exit(1);
 }
 
@@ -202,10 +218,8 @@ function getClientIp(req) {
   return raw;
 }
 
-function checkCredentials(username, password) {
-  const userOk = safeEqual(username, authUser);
-  const passOk = safeEqual(password, authPassword);
-  return userOk && passOk;
+async function checkCredentials(username, password) {
+  return appStore.verifyCredentials(username, password);
 }
 
 const config = loadConfig();
@@ -481,7 +495,7 @@ async function handleLogin(req, res) {
   }
   const username = typeof payload.username === 'string' ? payload.username.trim() : '';
   const password = typeof payload.password === 'string' ? payload.password : '';
-  if (!checkCredentials(username, password)) {
+  if (!(await checkCredentials(username, password))) {
     const result = authLimiter.recordFailure(clientIp);
     if (result.locked) {
       console.warn(`[auth] IP ${clientIp}: ${authMaxAttempts} неудачных попыток входа — блокировка на ${authLockoutSeconds} с.`);
@@ -570,7 +584,8 @@ async function handleRequest(req, res) {
       return;
     }
 
-    if (!getSession(req)) {
+    const session = getSession(req);
+    if (!session) {
       if (pathname.startsWith('/api/')) {
         sendJson(res, 401, { error: 'Требуется авторизация' });
       } else {
@@ -581,6 +596,79 @@ async function handleRequest(req, res) {
         });
         res.end();
       }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/history') {
+      try {
+        sendJson(res, 200, { sessions: await appStore.listSessions(session.user) });
+      } catch (e) {
+        sendJson(res, 500, { error: `Не удалось загрузить историю: ${e.message}` });
+      }
+      return;
+    }
+
+    if (req.method === 'DELETE' && pathname === '/api/history') {
+      try {
+        const deleted = await appStore.clearSessions(session.user);
+        sendJson(res, 200, { ok: true, deleted });
+      } catch (e) {
+        sendJson(res, 500, { error: `Не удалось очистить историю: ${e.message}` });
+      }
+      return;
+    }
+
+    if (pathname.startsWith('/api/history/')) {
+      let id;
+      try {
+        id = decodeURIComponent(pathname.slice('/api/history/'.length));
+      } catch {
+        sendJson(res, 400, { error: 'Некорректный идентификатор чата' });
+        return;
+      }
+      if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) {
+        sendJson(res, 400, { error: 'Некорректный идентификатор чата' });
+        return;
+      }
+      if (req.method === 'PUT') {
+        let payload;
+        try {
+          const raw = await readBody(req, 12 * 1024 * 1024);
+          payload = raw ? JSON.parse(raw) : {};
+        } catch (e) {
+          sendJson(res, 400, { error: `Некорректный JSON запроса: ${e.message}` });
+          return;
+        }
+        if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) {
+          sendJson(res, 400, { error: 'Ожидается объект чата с массивом items' });
+          return;
+        }
+        try {
+          const saved = await appStore.upsertSession(session.user, {
+            id,
+            title: payload.title,
+            createdAt: payload.createdAt,
+            updatedAt: payload.updatedAt,
+            items: payload.items,
+          });
+          sendJson(res, 200, { ok: true, session: saved });
+        } catch (e) {
+          sendJson(res, /Слишком большой/.test(e.message) ? 413 : 500, {
+            error: `Не удалось сохранить чат: ${e.message}`,
+          });
+        }
+        return;
+      }
+      if (req.method === 'DELETE') {
+        try {
+          await appStore.deleteSession(session.user, id);
+          sendJson(res, 200, { ok: true });
+        } catch (e) {
+          sendJson(res, 500, { error: `Не удалось удалить чат: ${e.message}` });
+        }
+        return;
+      }
+      sendJson(res, 405, { error: 'Метод не поддерживается' });
       return;
     }
 
@@ -851,7 +939,8 @@ await new Promise((resolve, reject) => {
     } else {
       console.log('HTTPS: отключён (HTTPS_ENABLED=0) — трафик передаётся по HTTP без шифрования');
     }
-    console.log(`Модель: ${config.model} · БД: ${config.databaseUrl.replace(/\/\/.*@/, '//***@')}`);
+    console.log(`Модель: ${config.model} · БД аналитики: ${config.databaseUrl.replace(/\/\/.*@/, '//***@')}`);
+    console.log(`БД приложения (пользователи и история): ${appStore.databaseName}`);
     console.log(`Авторизация (JWT HS256 + cookie): включена, пользователь: ${authUser}, срок токена ${authSessionTtlMinutes} мин.`);
     console.log(`Защита входа: ${authMaxAttempts} неудачных попыток -> блокировка на ${authLockoutSeconds} с.`);
     resolve();
@@ -868,6 +957,7 @@ async function shutdown() {
     ngrokListener = null;
   }
   server.close();
+  await appStore.close().catch(() => {});
   await pool.end().catch(() => {});
   process.exit(0);
 }

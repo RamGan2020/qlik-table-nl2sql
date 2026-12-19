@@ -327,6 +327,118 @@ function saveSessions() {
   }
 }
 
+// ---------------- Server-side history (separate app DB) ----------------
+
+let historySyncChain = Promise.resolve();
+
+function normalizeServerSession(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) return null;
+  return {
+    id,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title : 'Новый чат',
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowIso(),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : nowIso(),
+    items: Array.isArray(raw.items) ? raw.items : [],
+  };
+}
+
+function ensureAuthResponse(res) {
+  if (res.status === 401) {
+    window.location.href = '/login';
+    throw new Error('session_expired');
+  }
+}
+
+function enqueueHistorySync(label, task) {
+  const run = historySyncChain.catch(() => {}).then(task).catch((e) => {
+    if (e?.message !== 'session_expired') {
+      console.warn(`[history] ${label}: ${e.message || e}`);
+    }
+  });
+  historySyncChain = run;
+  return run;
+}
+
+function persistSessionToServer(session) {
+  const snapshot = {
+    id: session.id,
+    title: session.title || 'Новый чат',
+    createdAt: session.createdAt || nowIso(),
+    updatedAt: session.updatedAt || nowIso(),
+    items: Array.isArray(session.items) ? session.items : [],
+  };
+  return enqueueHistorySync(`save ${snapshot.id}`, async () => {
+    const res = await fetch(`/api/history/${encodeURIComponent(snapshot.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(snapshot),
+    });
+    ensureAuthResponse(res);
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const data = await res.json();
+        if (data?.error) msg = data.error;
+      } catch {
+        // ответ не JSON
+      }
+      throw new Error(msg);
+    }
+  });
+}
+
+function deleteSessionOnServer(id) {
+  return enqueueHistorySync(`delete ${id}`, async () => {
+    const res = await fetch(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    ensureAuthResponse(res);
+    if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+  });
+}
+
+function clearSessionsOnServer() {
+  return enqueueHistorySync('clear all', async () => {
+    const res = await fetch('/api/history', { method: 'DELETE' });
+    ensureAuthResponse(res);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  });
+}
+
+async function loadSessionsFromServer() {
+  try {
+    const res = await fetch('/api/history');
+    ensureAuthResponse(res);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const serverSessions = (Array.isArray(data.sessions) ? data.sessions : [])
+      .map(normalizeServerSession)
+      .filter(Boolean)
+      .slice(0, MAX_SESSIONS);
+    const localWithMessages = (state.sessions || []).filter((s) => Array.isArray(s.items) && s.items.length > 0);
+    let sessions = serverSessions;
+    if (!sessions.length && localWithMessages.length) {
+      sessions = localWithMessages.slice(0, MAX_SESSIONS).map((s) => normalizeServerSession({
+        ...s,
+        createdAt: s.createdAt || nowIso(),
+        updatedAt: s.updatedAt || nowIso(),
+        items: s.items,
+      })).filter(Boolean);
+      // Первичная миграция локальной истории в серверную БД.
+      for (const session of sessions) persistSessionToServer(session);
+    }
+    state.sessions = sessions.length ? sessions : [createSessionObject()];
+    saveSessions();
+    state.currentId = state.sessions[0].id;
+    renderHistory();
+    updateChatTitle();
+    renderChat();
+  } catch (e) {
+    if (e.message === 'session_expired') return;
+    console.warn(`[history] не удалось загрузить историю с сервера, используется локальная: ${e.message}`);
+  }
+}
+
 function updateTitleFromFirstMessage(session, text) {
   if (session.title === 'Новый чат' && session.items.length) {
     const title = String(text).replace(/\s+/g, ' ').trim().slice(0, 300);
@@ -385,6 +497,7 @@ function deleteSession(id) {
     state.currentId = state.sessions[0].id;
   }
   saveSessions();
+  deleteSessionOnServer(id);
   renderChat();
   renderHistory();
   updateChatTitle();
@@ -400,6 +513,7 @@ function clearAllHistory() {
   state.sessions = [createSessionObject()];
   state.currentId = state.sessions[0].id;
   saveSessions();
+  clearSessionsOnServer();
   renderChat();
   renderHistory();
   updateChatTitle();
@@ -993,6 +1107,7 @@ async function sendMessage(rawText, options = {}) {
   autoResizeInput();
   setStreamingUi(true);
   saveSessions();
+  persistSessionToServer(session);
   renderHistory();
 
   const payloadMessages = session.items
@@ -1108,6 +1223,7 @@ async function sendMessage(rawText, options = {}) {
     paintAssistant(refs, assistant);
     session.updatedAt = nowIso();
     saveSessions();
+    persistSessionToServer(session);
     renderHistory();
     scrollBottom();
     if (reportsDirty) refreshReports();
@@ -1603,6 +1719,7 @@ function init() {
   loadScenarios();
   refreshReports();
   checkHealth();
+  loadSessionsFromServer();
 }
 
 init();

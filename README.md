@@ -16,7 +16,7 @@ An MCP server that turns Russian natural-language questions into SQL against a r
 | Путь | Описание |
 |---|---|
 | `docker-compose.yml` | PostgreSQL 16 в Docker (порт 5433) |
-| `db/` | Схема БД (звезда) + генератор тестовых данных + описание |
+| `db/` | Схема БД аналитики (звезда), генератор тестовых данных, описание; `db/app_schema.sql` — схема отдельной БД приложения (пользователи и история чатов) |
 | `mcp-server/` | Код MCP-сервера: инструменты `nl_to_sql`, `execute_sql`, `refresh_schema`, `list_scenarios`, `run_scenario` |
 | `mcp-server/web/` | Веб-сервис AI-агента: HTTP API, чат с инструментами, интерфейс руководителя (`npm run web` → `https://127.0.0.1:30001`) |
 | `mcp-server/src/models/`, `mcp-server/src/relationships.yaml` | Семантическое ядро: модели таблиц и связи, редактируются аналитиками ([правила заполнения](mcp-server/src/models/README.md)) |
