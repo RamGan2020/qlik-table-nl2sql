@@ -4,6 +4,11 @@
 
 const STORAGE_KEY = 'qlik_agent_sessions_v1';
 const SIDEBAR_STATE_KEY = 'qlik_agent_sidebar_v2';
+const SIDEBAR_WIDTH_KEY = 'qlik_agent_sidebar_width_v1';
+const SIDEBAR_HIDDEN_KEY = 'qlik_agent_sidebar_hidden_v1';
+const SIDEBAR_DEFAULT_WIDTH = 310;
+const SIDEBAR_MIN_WIDTH = 240;
+const SIDEBAR_MAX_WIDTH = 520;
 const MAX_SESSIONS = 20;
 
 const QUICK_PROMPTS = [
@@ -44,12 +49,16 @@ const state = {
   scenarios: [],
   reportsCount: 0,
   sidebarCollapsed: { scenarios: true, quick: true, history: true, reports: true },
+  sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
+  sidebarHidden: false,
   streaming: false,
   abortController: null,
 };
 
 const el = {
+  app: document.querySelector('.app'),
   sidebar: document.getElementById('sidebar'),
+  sidebarResizer: document.getElementById('sidebarResizer'),
   sidebarOverlay: document.getElementById('sidebarOverlay'),
   menuBtn: document.getElementById('menuBtn'),
   newChatBtn: document.getElementById('newChatBtn'),
@@ -72,6 +81,7 @@ const el = {
   messageInput: document.getElementById('messageInput'),
   sendBtn: document.getElementById('sendBtn'),
   stopBtn: document.getElementById('stopBtn'),
+  floatingTooltip: document.getElementById('floatingTooltip'),
 };
 
 // ---------------- Utils ----------------
@@ -319,7 +329,8 @@ function saveSessions() {
 
 function updateTitleFromFirstMessage(session, text) {
   if (session.title === 'Новый чат' && session.items.length) {
-    session.title = truncate(String(text).replace(/\s+/g, ' ').trim(), 46);
+    const title = String(text).replace(/\s+/g, ' ').trim().slice(0, 300);
+    session.title = title || 'Новый чат';
   }
 }
 
@@ -430,16 +441,22 @@ function findScenarioTitle(id) {
   return found?.title || '';
 }
 
-function toolLabel(tool) {
+function toolFullLabel(tool) {
   if (tool.name === 'run_scenario') {
     const title = tool.payload?.scenario?.title || findScenarioTitle(tool.input?.id) || tool.input?.id;
     return title ? `Сценарий: ${title}` : 'Сценарий отчёта';
   }
   if (tool.name === 'query_database') {
-    return tool.input?.question ? `Запрос к базе: ${truncate(tool.input.question, 64)}` : 'Запрос к базе данных';
+    return tool.input?.question ? `Запрос к базе: ${tool.input.question}` : 'Запрос к базе данных';
   }
   if (tool.name === 'list_scenarios') return 'Список сценариев';
   return tool.name || 'Инструмент';
+}
+
+function toolLabel(tool) {
+  const full = toolFullLabel(tool);
+  if (tool.name === 'query_database' && full.length > 78) return truncate(full, 78);
+  return full;
 }
 
 function renderTableHtml(columns, rows) {
@@ -585,7 +602,7 @@ function renderToolCard(tool) {
   return `<div class="tool-card ${tool.ok === false ? 'error' : ''} ${body ? 'has-body' : ''}">
     <div class="tool-head">
       <span class="tool-ico">${toolIcon(tool.name)}</span>
-      <span class="tool-title">${escapeHtml(toolLabel(tool))}</span>
+      <span class="tool-title" data-tooltip="${escapeHtml(toolFullLabel(tool))}">${escapeHtml(toolLabel(tool))}</span>
       ${progress}
     </div>
     ${body ? `<div class="tool-body">${body}</div>` : ''}
@@ -1280,16 +1297,228 @@ function toggleSidebarSection(key) {
   saveSidebarState();
 }
 
+// ---------------- Truncated text tooltip ----------------
+
+const TRUNCATED_TEXT_SELECTOR = '.history-title, .topbar-title, .topbar-model, .tool-title, .scenario-desc';
+
+function isTooltipTruncated(target) {
+  if (!target) return false;
+  if (target.scrollWidth > target.clientWidth + 1 || target.scrollHeight > target.clientHeight + 1) return true;
+  return Boolean(target.dataset.tooltip) && (target.textContent || '').includes('…');
+}
+
+function hideFloatingTooltip() {
+  if (!el.floatingTooltip) return;
+  el.floatingTooltip.classList.add('hidden');
+  el.floatingTooltip.textContent = '';
+}
+
+function showFloatingTooltip(target) {
+  const tooltip = el.floatingTooltip;
+  if (!tooltip || !target) return;
+  if (!isTooltipTruncated(target)) {
+    hideFloatingTooltip();
+    return;
+  }
+  const text = (target.dataset.tooltip || target.textContent || '').trim();
+  if (!text) {
+    hideFloatingTooltip();
+    return;
+  }
+  tooltip.textContent = text;
+  tooltip.classList.remove('hidden');
+  const rect = target.getBoundingClientRect();
+  const tipRect = tooltip.getBoundingClientRect();
+  const margin = 8;
+  let left = rect.left;
+  left = Math.min(Math.max(margin, left), Math.max(margin, window.innerWidth - tipRect.width - margin));
+  let top = rect.bottom + 6;
+  if (top + tipRect.height > window.innerHeight - margin) {
+    top = Math.max(margin, rect.top - tipRect.height - 6);
+  }
+  tooltip.style.left = `${Math.round(left)}px`;
+  tooltip.style.top = `${Math.round(top)}px`;
+}
+
+function setupTruncationTooltips() {
+  if (!el.floatingTooltip) return;
+  document.addEventListener('pointerover', (event) => {
+    if (event.pointerType === 'touch') return;
+    const target = event.target?.closest?.(TRUNCATED_TEXT_SELECTOR);
+    if (target) showFloatingTooltip(target);
+  });
+  document.addEventListener('pointerout', (event) => {
+    const target = event.target?.closest?.(TRUNCATED_TEXT_SELECTOR);
+    if (!target) return;
+    if (event.relatedTarget && target.contains(event.relatedTarget)) return;
+    hideFloatingTooltip();
+  });
+  window.addEventListener('scroll', hideFloatingTooltip, true);
+  window.addEventListener('resize', hideFloatingTooltip);
+  document.addEventListener('pointerdown', hideFloatingTooltip);
+}
+
+// ---------------- Sidebar layout (desktop width / collapse) ----------------
+
+function isMobileViewport() {
+  return window.matchMedia('(max-width: 900px)').matches;
+}
+
+function clampSidebarWidth(width) {
+  const value = Number(width);
+  if (!Number.isFinite(value)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(value)));
+}
+
+function loadSidebarLayout() {
+  try {
+    const savedWidth = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(savedWidth) && savedWidth > 0) state.sidebarWidth = clampSidebarWidth(savedWidth);
+  } catch {
+    // остаётся ширина по умолчанию
+  }
+  try {
+    state.sidebarHidden = localStorage.getItem(SIDEBAR_HIDDEN_KEY) === '1';
+  } catch {
+    state.sidebarHidden = false;
+  }
+}
+
+function saveSidebarLayout() {
+  try {
+    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(state.sidebarWidth));
+    localStorage.setItem(SIDEBAR_HIDDEN_KEY, state.sidebarHidden ? '1' : '0');
+  } catch {
+    // игнорируем — состояние просто не сохранится
+  }
+}
+
+function applySidebarWidth() {
+  if (!el.app) return;
+  state.sidebarWidth = clampSidebarWidth(state.sidebarWidth);
+  el.app.style.setProperty('--sidebar-width', `${state.sidebarWidth}px`);
+  if (el.sidebarResizer) el.sidebarResizer.setAttribute('aria-valuenow', String(state.sidebarWidth));
+}
+
+function updateMenuButton() {
+  if (!el.menuBtn) return;
+  const expanded = isMobileViewport() ? el.sidebar.classList.contains('open') : !state.sidebarHidden;
+  el.menuBtn.setAttribute('aria-expanded', String(expanded));
+  el.menuBtn.setAttribute('aria-label', expanded ? 'Скрыть меню' : 'Показать меню');
+  el.menuBtn.title = expanded ? 'Свернуть меню' : 'Показать меню';
+}
+
+function applySidebarHidden() {
+  if (!el.app) return;
+  el.app.classList.toggle('sidebar-collapsed', state.sidebarHidden);
+  updateMenuButton();
+}
+
+function toggleDesktopSidebar() {
+  state.sidebarHidden = !state.sidebarHidden;
+  applySidebarHidden();
+  saveSidebarLayout();
+}
+
+function handleMenuToggle() {
+  if (isMobileViewport()) {
+    if (el.sidebar.classList.contains('open')) closeMobileSidebar();
+    else openMobileSidebar();
+  } else {
+    toggleDesktopSidebar();
+  }
+}
+
+function setupSidebarResizer() {
+  const resizer = el.sidebarResizer;
+  if (!resizer || !el.app) return;
+  let dragging = false;
+  let pointerId = null;
+
+  const start = (event) => {
+    if (isMobileViewport() || state.sidebarHidden) return;
+    if (typeof event.button === 'number' && event.button !== 0) return;
+    dragging = true;
+    pointerId = event.pointerId ?? null;
+    if (pointerId !== null) {
+      try {
+        resizer.setPointerCapture(pointerId);
+      } catch {
+        // pointer capture может быть недоступен
+      }
+    }
+    el.app.classList.add('resizing');
+    document.body.classList.add('sidebar-resizing');
+    event.preventDefault();
+  };
+
+  const move = (event) => {
+    if (!dragging) return;
+    if (pointerId !== null && event.pointerId !== undefined && event.pointerId !== pointerId) return;
+    const rect = el.app.getBoundingClientRect();
+    state.sidebarWidth = clampSidebarWidth(event.clientX - rect.left);
+    applySidebarWidth();
+  };
+
+  const finish = (event) => {
+    if (!dragging) return;
+    if (pointerId !== null && event?.pointerId !== undefined && event.pointerId !== pointerId) return;
+    dragging = false;
+    if (pointerId !== null) {
+      try {
+        resizer.releasePointerCapture(pointerId);
+      } catch {
+        // игнорируем
+      }
+    }
+    pointerId = null;
+    el.app.classList.remove('resizing');
+    document.body.classList.remove('sidebar-resizing');
+    saveSidebarLayout();
+  };
+
+  resizer.addEventListener('pointerdown', start);
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', finish);
+  window.addEventListener('pointercancel', finish);
+  resizer.addEventListener('lostpointercapture', () => {
+    if (!dragging) return;
+    dragging = false;
+    pointerId = null;
+    el.app.classList.remove('resizing');
+    document.body.classList.remove('sidebar-resizing');
+    saveSidebarLayout();
+  });
+
+  resizer.addEventListener('keydown', (event) => {
+    if (isMobileViewport() || state.sidebarHidden) return;
+    let next = state.sidebarWidth;
+    const step = event.shiftKey ? 32 : 16;
+    if (event.key === 'ArrowLeft') next -= step;
+    else if (event.key === 'ArrowRight') next += step;
+    else if (event.key === 'Home') next = SIDEBAR_MIN_WIDTH;
+    else if (event.key === 'End') next = SIDEBAR_MAX_WIDTH;
+    else return;
+    event.preventDefault();
+    state.sidebarWidth = clampSidebarWidth(next);
+    applySidebarWidth();
+    saveSidebarLayout();
+  });
+}
+
 // ---------------- Mobile ----------------
 
 function closeMobileSidebar() {
+  const wasOpen = el.sidebar.classList.contains('open');
   el.sidebar.classList.remove('open');
   el.sidebarOverlay.classList.add('hidden');
+  if (wasOpen) updateMenuButton();
 }
 
 function openMobileSidebar() {
   el.sidebar.classList.add('open');
   el.sidebarOverlay.classList.remove('hidden');
+  updateMenuButton();
 }
 
 // ---------------- Init ----------------
@@ -1323,11 +1552,12 @@ function bindEvents() {
   });
 
   el.newChatBtn.addEventListener('click', newChat);
-  el.menuBtn.addEventListener('click', () => {
-    if (el.sidebar.classList.contains('open')) closeMobileSidebar();
-    else openMobileSidebar();
-  });
+  el.menuBtn.addEventListener('click', handleMenuToggle);
   el.sidebarOverlay.addEventListener('click', closeMobileSidebar);
+  window.addEventListener('resize', () => {
+    if (!isMobileViewport() && el.sidebar.classList.contains('open')) closeMobileSidebar();
+    updateMenuButton();
+  });
 
   document.querySelectorAll('.side-toggle[data-toggle]').forEach((btn) => {
     btn.addEventListener('click', () => toggleSidebarSection(btn.dataset.toggle));
@@ -1358,11 +1588,16 @@ function init() {
   loadSessions();
   loadSidebarState();
   applySidebarState();
+  loadSidebarLayout();
+  applySidebarWidth();
+  applySidebarHidden();
   renderQuickPrompts();
   renderHistory();
   updateChatTitle();
   renderChat();
   bindEvents();
+  setupSidebarResizer();
+  setupTruncationTooltips();
   el.messageInput.focus();
 
   loadScenarios();
